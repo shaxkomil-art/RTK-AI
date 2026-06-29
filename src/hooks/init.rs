@@ -4236,9 +4236,7 @@ pub fn run_codebuddy_mode(
 ) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
     if !global {
-        anyhow::bail!(
-            "CodeBuddy support is global-only. Use: rtk init -g --agent codebuddy"
-        );
+        anyhow::bail!("CodeBuddy support is global-only. Use: rtk init -g --agent codebuddy");
     }
 
     let codebuddy_dir = resolve_codebuddy_dir()?;
