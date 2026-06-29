@@ -49,7 +49,7 @@ pub enum AgentTarget {
     Pi,
     /// Hermes CLI
     Hermes,
-    /// CodeBuddy Code
+    /// CodeBuddy
     Codebuddy,
 }
 
@@ -777,7 +777,7 @@ enum HookCommands {
     Gemini,
     /// Process Copilot preToolUse hook (VS Code + Copilot CLI, reads JSON from stdin)
     Copilot,
-    /// Process CodeBuddy Code PreToolUse hook (reads JSON from stdin)
+    /// Process CodeBuddy PreToolUse hook (reads JSON from stdin)
     Codebuddy,
     /// Check how a command would be rewritten by the hook engine (dry-run)
     Check {

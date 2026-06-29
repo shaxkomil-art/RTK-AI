@@ -35,7 +35,7 @@ const RTK_SLIM_CODEX: &str = include_str!("../../hooks/codex/rtk-awareness.md");
 /// Build agent-specific slim RTK awareness markdown from the shared Claude
 /// template. Only the agent display name, the `rtk discover` line, and the
 /// trailing markdown-filename reference differ between agents that reuse this
-/// format (e.g. CodeBuddy Code). Agents with a distinct format (Codex) ship
+/// format (e.g. CodeBuddy). Agents with a distinct format (Codex) ship
 /// their own `rtk-awareness.md`.
 fn rtk_awareness_for_agent(agent_name: &str, md_filename: &str) -> String {
     RTK_SLIM
@@ -1002,7 +1002,7 @@ fn patch_settings_json_command(
 ///
 /// `patch_settings_json_command` (Claude) is a thin wrapper that adds Claude-specific
 /// manual-instruction output and restart notices around this core helper. Other agents
-/// (e.g. CodeBuddy Code's `~/.codebuddy/`) call this directly with their own dir.
+/// (e.g. CodeBuddy's `~/.codebuddy/`) call this directly with their own dir.
 fn patch_settings_json_at(
     agent_dir: &Path,
     hook_command: &str,
@@ -4219,7 +4219,7 @@ fn uninstall_copilot_global_at(copilot_dir: &Path, ctx: InitContext) -> Result<V
     Ok(removed)
 }
 
-// ── CodeBuddy Code integration ──────────────────────────────
+// ── CodeBuddy integration ──────────────────────────────
 
 const CODEBUDDY_MD: &str = "CODEBUDDY.md";
 
@@ -4237,7 +4237,7 @@ pub fn run_codebuddy_mode(
     let InitContext { dry_run, .. } = ctx;
     if !global {
         anyhow::bail!(
-            "CodeBuddy Code support is global-only. Use: rtk init -g --agent codebuddy"
+            "CodeBuddy support is global-only. Use: rtk init -g --agent codebuddy"
         );
     }
 
@@ -4251,10 +4251,10 @@ pub fn run_codebuddy_mode(
         })?;
     }
 
-    // 1. Install CODEBUDDY.md (RTK awareness for CodeBuddy Code)
+    // 1. Install CODEBUDDY.md (RTK awareness for CodeBuddy)
     if !hook_only {
         let codebuddy_md_path = codebuddy_dir.join(CODEBUDDY_MD);
-        let content = rtk_awareness_for_agent("CodeBuddy Code", CODEBUDDY_MD);
+        let content = rtk_awareness_for_agent("CodeBuddy", CODEBUDDY_MD);
         write_if_changed(&codebuddy_md_path, &content, CODEBUDDY_MD, ctx)?;
     }
 
@@ -4264,7 +4264,7 @@ pub fn run_codebuddy_mode(
     if dry_run {
         print_dry_run_footer();
     } else {
-        println!("\nCodeBuddy Code hook installed (global).\n");
+        println!("\nCodeBuddy hook installed (global).\n");
         if !hook_only {
             println!(
                 "  CODEBUDDY.md: {}",
@@ -4275,7 +4275,7 @@ pub fn run_codebuddy_mode(
             PatchResult::Patched | PatchResult::WouldPatch => {}
             PatchResult::AlreadyPresent => {
                 println!("  settings.json: hook already present");
-                println!("  Restart CodeBuddy Code. Test with: git status\n");
+                println!("  Restart CodeBuddy. Test with: git status\n");
             }
             PatchResult::Declined | PatchResult::Skipped => {
                 println!(
@@ -4289,7 +4289,7 @@ pub fn run_codebuddy_mode(
     Ok(())
 }
 
-/// Remove CodeBuddy Code artifacts under the given config dir.
+/// Remove CodeBuddy artifacts under the given config dir.
 ///
 /// Pure filesystem logic, separated from CLI output so it can be unit-tested.
 /// Returns the list of human-readable removal descriptions (empty if nothing
@@ -4327,7 +4327,7 @@ fn uninstall_codebuddy_at(codebuddy_dir: &Path, ctx: InitContext) -> Result<Vec<
     Ok(removed)
 }
 
-/// Remove CodeBuddy Code artifacts during uninstall.
+/// Remove CodeBuddy artifacts during uninstall.
 pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
     let InitContext { dry_run, .. } = ctx;
     if !global {
@@ -4338,19 +4338,19 @@ pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
     let removed = uninstall_codebuddy_at(&codebuddy_dir, ctx)?;
 
     if removed.is_empty() {
-        println!("RTK CodeBuddy Code support was not installed (nothing to remove)");
+        println!("RTK CodeBuddy support was not installed (nothing to remove)");
     } else {
         let header = if dry_run {
-            "[dry-run] would uninstall RTK (CodeBuddy Code):"
+            "[dry-run] would uninstall RTK (CodeBuddy):"
         } else {
-            "RTK uninstalled (CodeBuddy Code):"
+            "RTK uninstalled (CodeBuddy):"
         };
         println!("{}", header);
         for item in &removed {
             println!("  - {}", item);
         }
         if !dry_run {
-            println!("\nRestart CodeBuddy Code to apply changes.");
+            println!("\nRestart CodeBuddy to apply changes.");
         }
     }
 

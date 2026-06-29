@@ -37,7 +37,7 @@ Agent runs "cargo test"
 | OpenClaw | TypeScript plugin (`before_tool_call`) | Yes |
 | Pi | TypeScript extension (`tool_call` event) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
-| CodeBuddy Code | Shell hook (`PreToolUse`) | Yes |
+| CodeBuddy | Shell hook (`PreToolUse`) | Yes |
 | Cline / Roo Code | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | AGENTS.md instructions | N/A |
@@ -175,13 +175,13 @@ rtk init --agent antigravity    # creates .agents/rules/antigravity-rtk-rules.md
 
 Antigravity reads `.agents/rules/` as custom instructions. RTK adds guidance telling Antigravity to prefer `rtk <cmd>` over raw commands.
 
-### CodeBuddy Code
+### CodeBuddy
 
 ```bash
 rtk init -g --agent codebuddy    # installs hook + patches ~/.codebuddy/settings.json
 ```
 
-CodeBuddy Code uses the same `PreToolUse` hook mechanism as Claude Code. The hook transparently rewrites Bash commands before execution. A `CODEBUDDY.md` file with RTK awareness instructions is also installed to `~/.codebuddy/CODEBUDDY.md`.
+CodeBuddy uses the same `PreToolUse` hook mechanism as Claude Code. The hook transparently rewrites Bash commands before execution. A `CODEBUDDY.md` file with RTK awareness instructions is also installed to `~/.codebuddy/CODEBUDDY.md`.
 
 Uninstall:
 
@@ -201,7 +201,7 @@ Support is blocked on upstream `BeforeToolCallback` ([mistral-vibe#531](https://
 | **Plugin** | TypeScript, JavaScript, or Python in agent's plugin system | Transparent, in-place mutation when the agent allows it |
 | **Rules file** | Prompt-level instructions | Guidance only — agent is told to prefer `rtk <cmd>` |
 
-Rules file integrations (Cline, Windsurf, Codex, Kilo Code, Antigravity) rely on the model following instructions. Full hook integrations (Claude Code, CodeBuddy Code, Cursor, Gemini) are guaranteed — the command is rewritten before the agent sees it. Plugin integrations (OpenCode, Pi) use in-place mutation via the agent's TypeScript extension API.
+Rules file integrations (Cline, Windsurf, Codex, Kilo Code, Antigravity) rely on the model following instructions. Full hook integrations (Claude Code, CodeBuddy, Cursor, Gemini) are guaranteed — the command is rewritten before the agent sees it. Plugin integrations (OpenCode, Pi) use in-place mutation via the agent's TypeScript extension API.
 
 ## Windows support
 

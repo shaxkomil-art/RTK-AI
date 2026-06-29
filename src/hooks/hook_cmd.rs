@@ -420,11 +420,11 @@ fn run_claude_inner(input: &str) -> Option<String> {
     }
 }
 
-// ── CodeBuddy Code native hook ─────────────────────────────────
+// ── CodeBuddy native hook ─────────────────────────────────
 
-/// Run the CodeBuddy Code PreToolUse hook natively.
+/// Run the CodeBuddy PreToolUse hook natively.
 ///
-/// CodeBuddy Code uses the same hook JSON protocol as Claude Code
+/// CodeBuddy uses the same hook JSON protocol as Claude Code
 /// (`tool_input.command` + `PreToolUse` event), so this delegates
 /// directly to `run_claude` — zero protocol duplication.
 pub fn run_codebuddy() -> Result<()> {

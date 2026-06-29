@@ -12,7 +12,7 @@ pub const BEFORE_TOOL_KEY: &str = "BeforeTool";
 pub const CLAUDE_HOOK_COMMAND: &str = "rtk hook claude";
 /// Native Rust hook command for Cursor (replaces rtk-rewrite.sh).
 pub const CURSOR_HOOK_COMMAND: &str = "rtk hook cursor";
-/// Native Rust hook command for CodeBuddy Code (replaces rtk-rewrite.sh).
+/// Native Rust hook command for CodeBuddy (replaces rtk-rewrite.sh).
 pub const CODEBUDDY_HOOK_COMMAND: &str = "rtk hook codebuddy";
 
 pub const CONFIG_DIR: &str = ".config";
