@@ -16,7 +16,10 @@ rtk init -g --agent codebuddy
 
 ## Files
 
-- `rtk-awareness.md` — Slim RTK awareness instructions written to `~/.codebuddy/CODEBUDDY.md`
+- `README.md` — this file (hook format + protocol notes)
+- `~/.codebuddy/CODEBUDDY.md` — slim RTK awareness instructions, generated at
+  install time from the shared `hooks/claude/rtk-awareness.md` template (no
+  per-agent copy is shipped in this directory)
 
 ## Hook format
 
@@ -39,3 +42,16 @@ The hook responds with:
   }
 }
 ```
+
+## Protocol stability
+
+CodeBuddy Code is an independent product (hosted at
+[cnb.cool/codebuddy/codebuddy-code](https://cnb.cool/codebuddy/codebuddy-code)),
+not a Claude Code fork or wrapper. The `PreToolUse` JSON shape (`tool_name` +
+`tool_input.command`) is the only contract this hook depends on, and it is a
+stable subset of the protocol both agents share. If Claude Code evolves its
+own `settings.json` schema or hook payload, CodeBuddy Code's format is not
+guaranteed to follow — RTK treats them as separate integrations and will
+track each independently. The hook deliberately reads only the `command`
+field and ignores unknown keys, so additive changes on either side do not
+break the rewrite.

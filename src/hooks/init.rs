@@ -32,6 +32,17 @@ const PI_PLUGIN: &str = include_str!("../../hooks/pi/rtk.ts");
 const RTK_SLIM: &str = include_str!("../../hooks/claude/rtk-awareness.md");
 const RTK_SLIM_CODEX: &str = include_str!("../../hooks/codex/rtk-awareness.md");
 
+/// Build agent-specific slim RTK awareness markdown from the shared Claude
+/// template. Only the agent display name, the `rtk discover` line, and the
+/// trailing markdown-filename reference differ between agents that reuse this
+/// format (e.g. CodeBuddy Code). Agents with a distinct format (Codex) ship
+/// their own `rtk-awareness.md`.
+fn rtk_awareness_for_agent(agent_name: &str, md_filename: &str) -> String {
+    RTK_SLIM
+        .replace("Claude Code", agent_name)
+        .replace("CLAUDE.md", md_filename)
+}
+
 /// Template written by `rtk init` when no filters.toml exists yet.
 const FILTERS_TEMPLATE: &str = r#"# Project-local RTK filters — commit this file with your repo.
 # Filters here override user-global and built-in filters.
@@ -78,6 +89,17 @@ pub enum PatchMode {
     Ask,  // Default: prompt user [y/N]
     Auto, // --auto-patch: no prompt
     Skip, // --no-patch: manual instructions
+}
+
+/// Resolve the patch mode from the CLI flags shared by every agent path.
+pub fn patch_mode_from_flags(auto_patch: bool, no_patch: bool) -> PatchMode {
+    if auto_patch {
+        PatchMode::Auto
+    } else if no_patch {
+        PatchMode::Skip
+    } else {
+        PatchMode::Ask
+    }
 }
 
 /// Result of settings.json patching operation
@@ -524,9 +546,9 @@ fn print_manual_instructions(hook_command: &str, include_opencode: bool) {
     }
 }
 
-/// Remove hook entries from parsed settings.json that match any of the given
-/// commands or the legacy `rtk-rewrite.sh` script path.
-fn remove_matching_hooks_from_json(root: &mut serde_json::Value, hook_commands: &[&str]) -> bool {
+/// Remove hook entries from parsed settings.json that match the given
+/// command or the legacy `rtk-rewrite.sh` script path.
+fn remove_matching_hooks_from_json(root: &mut serde_json::Value, hook_command: &str) -> bool {
     let hooks = match root
         .get_mut("hooks")
         .and_then(|h| h.get_mut(PRE_TOOL_USE_KEY))
@@ -545,10 +567,8 @@ fn remove_matching_hooks_from_json(root: &mut serde_json::Value, hook_commands: 
         if let Some(hooks_array) = entry.get("hooks").and_then(|h| h.as_array()) {
             for hook in hooks_array {
                 if let Some(command) = hook.get("command").and_then(|c| c.as_str()) {
-                    // Match legacy script path or any of the specified hook commands
-                    if command.contains(REWRITE_HOOK_FILE)
-                        || hook_commands.iter().any(|cmd| *cmd == command)
-                    {
+                    // Match legacy script path or the specified hook command
+                    if command.contains(REWRITE_HOOK_FILE) || command == hook_command {
                         return false;
                     }
                 }
@@ -561,12 +581,12 @@ fn remove_matching_hooks_from_json(root: &mut serde_json::Value, hook_commands: 
 }
 
 /// Remove RTK hook entries from a settings.json file at the given path.
-/// Matches any hook command that equals one of `hook_commands` or contains
+/// Matches a hook command equal to `hook_command` or containing
 /// `REWRITE_HOOK_FILE` (legacy script path).
 /// Backs up before modification, returns true if hook was found and removed.
 fn remove_hooks_from_settings_at(
     settings_path: &Path,
-    hook_commands: &[&str],
+    hook_command: &str,
     ctx: InitContext,
 ) -> Result<bool> {
     let InitContext { verbose, dry_run } = ctx;
@@ -588,7 +608,7 @@ fn remove_hooks_from_settings_at(
     let mut root: serde_json::Value = serde_json::from_str(&content)
         .with_context(|| format!("Failed to parse {} as JSON", settings_path.display()))?;
 
-    let removed = remove_matching_hooks_from_json(&mut root, hook_commands);
+    let removed = remove_matching_hooks_from_json(&mut root, hook_command);
 
     if removed {
         if dry_run {
@@ -626,11 +646,7 @@ fn remove_hooks_from_settings_at(
 fn remove_hook_from_settings(ctx: InitContext) -> Result<bool> {
     let claude_dir = resolve_claude_dir()?;
     let settings_path = claude_dir.join(SETTINGS_JSON);
-    remove_hooks_from_settings_at(
-        &settings_path,
-        &[CLAUDE_HOOK_COMMAND],
-        ctx,
-    )
+    remove_hooks_from_settings_at(&settings_path, CLAUDE_HOOK_COMMAND, ctx)
 }
 
 /// Full uninstall for Claude, Gemini, Codex, Cursor, or Pi artifacts.
@@ -954,30 +970,39 @@ fn patch_settings_json_command(
     ctx: InitContext,
 ) -> Result<PatchResult> {
     let claude_dir = resolve_claude_dir()?;
-
-    // For Claude Code, PatchMode::Skip and Declined show manual instructions
-    let mode = match mode {
-        PatchMode::Skip => {
-            print_manual_instructions(hook_command, include_opencode);
-            PatchMode::Skip
-        }
-        other => other,
-    };
+    let settings_path = claude_dir.join(SETTINGS_JSON);
 
     let result = patch_settings_json_at(&claude_dir, hook_command, mode, ctx)?;
 
-    // On Declined, also show manual instructions (Claude-specific)
-    if matches!(result, PatchResult::Declined) {
+    // Claude Code shows manual instructions when the user skips or declines
+    // (so the user can still wire the hook by hand if they want).
+    if matches!(result, PatchResult::Skipped | PatchResult::Declined) {
         print_manual_instructions(hook_command, include_opencode);
+    }
+
+    // Claude-specific success output (backup hint + restart notice)
+    if result == PatchResult::Patched {
+        if settings_path.with_extension("json.bak").exists() {
+            println!(
+                "  Backup: {}",
+                settings_path.with_extension("json.bak").display()
+            );
+        }
+        if include_opencode {
+            println!("  Restart Claude Code and OpenCode. Test with: git status");
+        } else {
+            println!("  Restart Claude Code. Test with: git status");
+        }
     }
 
     Ok(result)
 }
 
 /// Patch settings.json in the given agent config directory with the RTK PreToolUse hook.
-/// Mirrors `patch_settings_json_command` but accepts an explicit directory instead of
-/// hard-coding the Claude config dir — used for agents whose config lives elsewhere
-/// (e.g. CodeBuddy Code's `~/.codebuddy/`).
+///
+/// `patch_settings_json_command` (Claude) is a thin wrapper that adds Claude-specific
+/// manual-instruction output and restart notices around this core helper. Other agents
+/// (e.g. CodeBuddy Code's `~/.codebuddy/`) call this directly with their own dir.
 fn patch_settings_json_at(
     agent_dir: &Path,
     hook_command: &str,
@@ -4198,9 +4223,6 @@ fn uninstall_copilot_global_at(copilot_dir: &Path, ctx: InitContext) -> Result<V
 
 const CODEBUDDY_MD: &str = "CODEBUDDY.md";
 
-// Embedded slim RTK awareness instructions for CodeBuddy Code
-const RTK_SLIM_CODEBUDDY: &str = include_str!("../../hooks/codebuddy/rtk-awareness.md");
-
 fn resolve_codebuddy_dir() -> Result<PathBuf> {
     resolve_home_subdir(CODEBUDDY_DIR)
 }
@@ -4232,7 +4254,8 @@ pub fn run_codebuddy_mode(
     // 1. Install CODEBUDDY.md (RTK awareness for CodeBuddy Code)
     if !hook_only {
         let codebuddy_md_path = codebuddy_dir.join(CODEBUDDY_MD);
-        write_if_changed(&codebuddy_md_path, RTK_SLIM_CODEBUDDY, CODEBUDDY_MD, ctx)?;
+        let content = rtk_awareness_for_agent("CodeBuddy Code", CODEBUDDY_MD);
+        write_if_changed(&codebuddy_md_path, &content, CODEBUDDY_MD, ctx)?;
     }
 
     // 2. Patch ~/.codebuddy/settings.json with the PreToolUse hook
@@ -4249,9 +4272,10 @@ pub fn run_codebuddy_mode(
             );
         }
         match result {
-            PatchResult::Patched => {}
+            PatchResult::Patched | PatchResult::WouldPatch => {}
             PatchResult::AlreadyPresent => {
                 println!("  settings.json: hook already present");
+                println!("  Restart CodeBuddy Code. Test with: git status\n");
             }
             PatchResult::Declined | PatchResult::Skipped => {
                 println!(
@@ -4260,28 +4284,18 @@ pub fn run_codebuddy_mode(
                      [{{\"type\": \"command\", \"command\": \"rtk hook codebuddy\"}}]}}]}}}}"
                 );
             }
-            PatchResult::WouldPatch => {}
         }
-        println!("  Restart CodeBuddy Code. Test with: git status\n");
     }
     Ok(())
 }
 
-/// Remove CodeBuddy Code artifacts during uninstall.
-pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
+/// Remove CodeBuddy Code artifacts under the given config dir.
+///
+/// Pure filesystem logic, separated from CLI output so it can be unit-tested.
+/// Returns the list of human-readable removal descriptions (empty if nothing
+/// was found). Does not print anything except dry-run notices.
+fn uninstall_codebuddy_at(codebuddy_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
     let InitContext { dry_run, .. } = ctx;
-    if !global {
-        anyhow::bail!("CodeBuddy uninstall only works with --global flag");
-    }
-
-    let codebuddy_dir = match resolve_codebuddy_dir() {
-        Ok(d) => d,
-        Err(_) => {
-            println!("RTK CodeBuddy support was not installed (nothing to remove)");
-            return Ok(());
-        }
-    };
-
     let mut removed = Vec::new();
 
     // Remove CODEBUDDY.md
@@ -4301,16 +4315,31 @@ pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
 
     // Remove RTK hook from settings.json
     let settings_path = codebuddy_dir.join(SETTINGS_JSON);
-    if settings_path.exists() {
-        if remove_hooks_from_settings_at(&settings_path, &[CODEBUDDY_HOOK_COMMAND], ctx)? {
-            removed.push(format!(
-                "settings.json: removed RTK hook entry ({})",
-                settings_path.display()
-            ));
-        }
+    if settings_path.exists()
+        && remove_hooks_from_settings_at(&settings_path, CODEBUDDY_HOOK_COMMAND, ctx)?
+    {
+        removed.push(format!(
+            "settings.json: removed RTK hook entry ({})",
+            settings_path.display()
+        ));
     }
 
-    if !removed.is_empty() {
+    Ok(removed)
+}
+
+/// Remove CodeBuddy Code artifacts during uninstall.
+pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
+    let InitContext { dry_run, .. } = ctx;
+    if !global {
+        anyhow::bail!("CodeBuddy uninstall only works with --global flag");
+    }
+
+    let codebuddy_dir = resolve_codebuddy_dir()?;
+    let removed = uninstall_codebuddy_at(&codebuddy_dir, ctx)?;
+
+    if removed.is_empty() {
+        println!("RTK CodeBuddy Code support was not installed (nothing to remove)");
+    } else {
         let header = if dry_run {
             "[dry-run] would uninstall RTK (CodeBuddy Code):"
         } else {
@@ -4323,8 +4352,6 @@ pub fn uninstall_codebuddy(global: bool, ctx: InitContext) -> Result<()> {
         if !dry_run {
             println!("\nRestart CodeBuddy Code to apply changes.");
         }
-    } else {
-        println!("RTK CodeBuddy Code support was not installed (nothing to remove)");
     }
 
     if dry_run {
@@ -5631,7 +5658,7 @@ mod tests {
             }
         });
 
-        let removed = remove_matching_hooks_from_json(&mut json_content, &[CLAUDE_HOOK_COMMAND]);
+        let removed = remove_matching_hooks_from_json(&mut json_content, CLAUDE_HOOK_COMMAND);
         assert!(removed);
 
         // Should have only one hook left
@@ -5666,7 +5693,7 @@ mod tests {
             }
         });
 
-        let removed = remove_matching_hooks_from_json(&mut json_content, &[CLAUDE_HOOK_COMMAND]);
+        let removed = remove_matching_hooks_from_json(&mut json_content, CLAUDE_HOOK_COMMAND);
         assert!(removed);
 
         let pre_tool_use = json_content["hooks"]["PreToolUse"].as_array().unwrap();
@@ -5691,7 +5718,7 @@ mod tests {
             }
         });
 
-        let removed = remove_matching_hooks_from_json(&mut json_content, &[CLAUDE_HOOK_COMMAND]);
+        let removed = remove_matching_hooks_from_json(&mut json_content, CLAUDE_HOOK_COMMAND);
         assert!(!removed);
     }
 
@@ -7004,5 +7031,71 @@ mod tests {
             "Hook config must not be written when the upsert aborts: {}",
             hook_path.display()
         );
+    }
+
+    // ── uninstall_codebuddy_at ───────────────────────────────────
+
+    #[test]
+    fn test_uninstall_codebuddy_at_removes_md_and_hook() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+
+        fs::write(dir.join(CODEBUDDY_MD), "rtk awareness").unwrap();
+        let settings = dir.join(SETTINGS_JSON);
+        fs::write(
+            &settings,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": CODEBUDDY_HOOK_COMMAND}]}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let removed = uninstall_codebuddy_at(dir, InitContext::default()).unwrap();
+
+        assert_eq!(removed.len(), 2);
+        assert!(!dir.join(CODEBUDDY_MD).exists());
+        let content = fs::read_to_string(&settings).unwrap();
+        assert!(!content.contains(CODEBUDDY_HOOK_COMMAND));
+    }
+
+    #[test]
+    fn test_uninstall_codebuddy_at_idempotent_when_nothing_installed() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+
+        let removed = uninstall_codebuddy_at(dir, InitContext::default()).unwrap();
+
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn test_uninstall_codebuddy_at_preserves_third_party_hooks() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+
+        let settings = dir.join(SETTINGS_JSON);
+        fs::write(
+            &settings,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "other-agent-hook"}]}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let removed = uninstall_codebuddy_at(dir, InitContext::default()).unwrap();
+
+        assert!(removed.is_empty());
+        let content = fs::read_to_string(&settings).unwrap();
+        assert!(content.contains("other-agent-hook"));
     }
 }
