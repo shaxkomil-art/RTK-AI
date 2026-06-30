@@ -480,7 +480,7 @@ pub fn run_codebuddy() -> Result<()> {
         _ => "ask",
     };
 
-    audit_log("rewrite", &cmd, &rewritten);
+    audit_log(decision, &cmd, &rewritten);
 
     let output = json!({
         "hookSpecificOutput": {
