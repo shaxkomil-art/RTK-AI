@@ -4305,6 +4305,7 @@ fn uninstall_codebuddy_at(codebuddy_dir: &Path, ctx: InitContext) -> Result<Vec<
                 codebuddy_md.display()
             );
         } else {
+            // nosemgrep: filesystem-deletion
             fs::remove_file(&codebuddy_md)
                 .with_context(|| format!("Failed to remove {}", codebuddy_md.display()))?;
         }
