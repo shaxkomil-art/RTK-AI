@@ -3,8 +3,11 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use super::lexer::{split_on_operators, tokenize, TokenKind};
+use super::lexer::{
+    contains_compound_boundary, split_on_operators, tokenize, ParsedToken, TokenKind,
+};
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
+use super::suffix::{contains_unhandled_redirect, split_rewrite_suffix, SuffixSafety};
 
 /// Result of classifying a command.
 #[derive(Debug, PartialEq)]
@@ -19,6 +22,28 @@ pub enum Classification {
         base_command: String,
     },
     Ignored,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteResult {
+    pub command: String,
+    pub requires_ask: bool,
+}
+
+impl RewriteResult {
+    fn auto_allow(command: String) -> Self {
+        Self {
+            command,
+            requires_ask: false,
+        }
+    }
+
+    fn ask_only(command: String) -> Self {
+        Self {
+            command,
+            requires_ask: true,
+        }
+    }
 }
 
 /// Average token counts per category for estimation when no output_len available.
@@ -404,42 +429,6 @@ pub fn strip_disabled_prefix(cmd: &str) -> (&str, &str) {
     (prefix_part, rest)
 }
 
-fn strip_trailing_redirects(cmd: &str) -> (&str, &str) {
-    let tokens = tokenize(cmd);
-    if tokens.is_empty() {
-        return (cmd, "");
-    }
-
-    let mut redir_boundary = tokens.len();
-    let mut i = tokens.len();
-    while i > 0 {
-        i -= 1;
-        match tokens[i].kind {
-            TokenKind::Redirect => {
-                redir_boundary = i;
-            }
-            TokenKind::Arg => {
-                if i > 0 && tokens[i - 1].kind == TokenKind::Redirect {
-                    redir_boundary = i - 1;
-                    i -= 1;
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-
-    if redir_boundary >= tokens.len() {
-        return (cmd, "");
-    }
-
-    let cut = tokens[redir_boundary].offset;
-    let cmd_part = cmd[..cut].trim_end();
-    let redir_part = &cmd[cmd_part.len()..];
-    (cmd_part, redir_part)
-}
-
 lazy_static! {
     /// Matches a bash line-continuation: a backslash immediately followed by
     /// `\n` or `\r\n`, *plus* any horizontal whitespace on the line before AND
@@ -462,8 +451,10 @@ fn collapse_line_continuations(s: &str) -> std::borrow::Cow<'_, str> {
 /// Returns `None` if the command is unsupported or ignored (hook should pass through).
 ///
 /// Handles compound commands (`&&`, `||`, `;`) by rewriting each segment independently.
-/// For pipes (`|`), only rewrites the left-hand command (pipe targets stay raw),
-/// but continues rewriting segments after subsequent `&&`/`||`/`;` operators.
+/// For pipes (`|`), leaves the left-hand command raw for content-sensitive
+/// consumers. It rewrites the producer only when every remaining pipe stage is
+/// known to accept RTK-filtered output, then continues rewriting segments after
+/// subsequent `&&`/`||`/`;` operators.
 /// Also strips user-configured transparent wrapper prefixes
 /// (`[hooks].transparent_prefixes` in `config.toml`) before routing.
 ///
@@ -484,6 +475,14 @@ pub fn rewrite_command(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
+    rewrite_command_with_policy(cmd, excluded, transparent_prefixes).map(|result| result.command)
+}
+
+pub fn rewrite_command_with_policy(
+    cmd: &str,
+    excluded: &[String],
+    transparent_prefixes: &[String],
+) -> Option<RewriteResult> {
     // Bash line continuations (`\<NL>`, `\<CRLF>`) and the leading whitespace that
     // follows are syntactically equivalent to a single space, but `cmd.trim()` does
     // not unwrap them so a leading backslash-newline used to defeat the whole matcher.
@@ -504,13 +503,12 @@ pub fn rewrite_command(
     // Simple (non-compound) already-RTK command — return as-is.
     // For compound commands that start with "rtk" (e.g. "rtk git add . && cargo test"),
     // fall through to rewrite_compound so the remaining segments get rewritten.
-    let has_compound = trimmed.contains("&&")
-        || trimmed.contains("||")
-        || trimmed.contains(';')
-        || trimmed.contains('|')
-        || trimmed.contains(" & ");
-    if !has_compound && (trimmed.starts_with("rtk ") || trimmed == "rtk") {
-        return Some(trimmed.to_string());
+    if (trimmed.starts_with("rtk ") || trimmed == "rtk") && !contains_compound_boundary(trimmed) {
+        let suffix = split_rewrite_suffix(trimmed);
+        return Some(RewriteResult {
+            command: trimmed.to_string(),
+            requires_ask: suffix.safety == SuffixSafety::AskOnly,
+        });
     }
 
     rewrite_compound(trimmed, &compiled, &normalized_prefixes)
@@ -521,10 +519,11 @@ fn rewrite_compound(
     cmd: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
-) -> Option<String> {
+) -> Option<RewriteResult> {
     let tokens = tokenize(cmd);
     let mut result = String::with_capacity(cmd.len() + 32);
     let mut any_changed = false;
+    let mut requires_ask = false;
     let mut seg_start: usize = 0;
 
     for tok in &tokens {
@@ -534,12 +533,16 @@ fn rewrite_compound(
         match tok.kind {
             TokenKind::Operator => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
+                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes);
+                let command = rewritten
+                    .as_ref()
+                    .map(|r| r.command.as_str())
+                    .unwrap_or(seg);
+                if command != seg {
                     any_changed = true;
                 }
-                result.push_str(&rewritten);
+                requires_ask |= rewritten.as_ref().is_some_and(|r| r.requires_ask);
+                result.push_str(command);
                 if tok.value == ";" {
                     result.push(';');
                     let after = tok.offset + tok.value.len();
@@ -557,27 +560,31 @@ fn rewrite_compound(
                 }
             }
             TokenKind::Pipe => {
+                // Issue #1560: content-sensitive consumers need raw stdout.
+                // Recover rewrites only for pipe tails that accept RTK-filtered
+                // output, such as `cargo test | tail -50`.
                 let seg = cmd[seg_start..tok.offset].trim();
-                let is_pipe_incompatible = seg.starts_with("find ")
-                    || seg == "find"
-                    || seg.starts_with("fd ")
-                    || seg == "fd";
-                let rewritten = if is_pipe_incompatible {
-                    seg.to_string()
-                } else {
-                    rewrite_segment(seg, excluded, transparent_prefixes)
-                        .unwrap_or_else(|| seg.to_string())
-                };
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-
                 let pipe_group_end = tokens.iter().find(|t| {
                     t.offset > tok.offset
                         && (t.kind == TokenKind::Operator
                             || (t.kind == TokenKind::Shellism && t.value == "&"))
                 });
+                let pipe_group_end_offset = pipe_group_end.map(|t| t.offset).unwrap_or(cmd.len());
+                let pipe_tail = cmd[tok.offset..pipe_group_end_offset].trim();
+                let rewritten = if pipe_tail_accepts_filtered_output(pipe_tail) {
+                    rewrite_segment(seg, excluded, transparent_prefixes)
+                } else {
+                    None
+                };
+                let command = rewritten
+                    .as_ref()
+                    .map(|r| r.command.as_str())
+                    .unwrap_or(seg);
+                if command != seg {
+                    any_changed = true;
+                }
+                requires_ask |= rewritten.as_ref().is_some_and(|r| r.requires_ask);
+                result.push_str(command);
 
                 match pipe_group_end {
                     Some(next_op) => {
@@ -588,18 +595,29 @@ fn rewrite_compound(
                     None => {
                         result.push(' ');
                         result.push_str(cmd[tok.offset..].trim_start());
-                        return if any_changed { Some(result) } else { None };
+                        return if any_changed {
+                            Some(RewriteResult {
+                                command: result,
+                                requires_ask,
+                            })
+                        } else {
+                            None
+                        };
                     }
                 }
             }
             TokenKind::Shellism if tok.value == "&" => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes)
-                    .unwrap_or_else(|| seg.to_string());
-                if rewritten != seg {
+                let rewritten = rewrite_segment(seg, excluded, transparent_prefixes);
+                let command = rewritten
+                    .as_ref()
+                    .map(|r| r.command.as_str())
+                    .unwrap_or(seg);
+                if command != seg {
                     any_changed = true;
                 }
-                result.push_str(&rewritten);
+                requires_ask |= rewritten.as_ref().is_some_and(|r| r.requires_ask);
+                result.push_str(command);
                 result.push_str(" & ");
                 seg_start = tok.offset + tok.value.len();
                 while seg_start < cmd.len() && cmd.as_bytes().get(seg_start) == Some(&b' ') {
@@ -611,18 +629,100 @@ fn rewrite_compound(
     }
 
     let seg = cmd[seg_start..].trim();
-    let rewritten =
-        rewrite_segment(seg, excluded, transparent_prefixes).unwrap_or_else(|| seg.to_string());
-    if rewritten != seg {
+    let rewritten = rewrite_segment(seg, excluded, transparent_prefixes);
+    let command = rewritten
+        .as_ref()
+        .map(|r| r.command.as_str())
+        .unwrap_or(seg);
+    if command != seg {
         any_changed = true;
     }
-    result.push_str(&rewritten);
+    requires_ask |= rewritten.as_ref().is_some_and(|r| r.requires_ask);
+    result.push_str(command);
 
     if any_changed {
-        Some(result)
+        Some(RewriteResult {
+            command: result,
+            requires_ask,
+        })
     } else {
         None
     }
+}
+
+fn pipe_tail_accepts_filtered_output(pipe_tail: &str) -> bool {
+    let tokens = tokenize(pipe_tail);
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0;
+    let mut saw_stage = false;
+    while idx < tokens.len() {
+        if tokens[idx].kind != TokenKind::Pipe {
+            return false;
+        }
+        idx += 1;
+
+        if idx >= tokens.len() || tokens[idx].kind != TokenKind::Arg {
+            return false;
+        }
+        let cmd = strip_absolute_path(&tokens[idx].value);
+        idx += 1;
+
+        let args_start = idx;
+        while idx < tokens.len() && tokens[idx].kind != TokenKind::Pipe {
+            if tokens[idx].kind != TokenKind::Arg {
+                return false;
+            }
+            idx += 1;
+        }
+
+        if !pipe_stage_accepts_filtered_output(&cmd, &tokens[args_start..idx]) {
+            return false;
+        }
+        saw_stage = true;
+    }
+
+    saw_stage
+}
+
+fn pipe_stage_accepts_filtered_output(cmd: &str, args: &[ParsedToken]) -> bool {
+    match cmd {
+        "head" | "tail" => head_tail_reads_stdin_only(args),
+        "cat" => args.is_empty(),
+        _ => false,
+    }
+}
+
+fn head_tail_reads_stdin_only(args: &[ParsedToken]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].value.as_str() {
+            "-n" | "--lines" => {
+                idx += 1;
+                if idx >= args.len() || !is_decimal_count(&args[idx].value) {
+                    return false;
+                }
+            }
+            value if is_short_line_count(value) || is_long_line_count(value) => {}
+            _ => return false,
+        }
+        idx += 1;
+    }
+    true
+}
+
+fn is_short_line_count(value: &str) -> bool {
+    value.strip_prefix('-').is_some_and(is_decimal_count)
+}
+
+fn is_long_line_count(value: &str) -> bool {
+    value.strip_prefix("--lines=").is_some_and(is_decimal_count)
+}
+
+fn is_decimal_count(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn rewrite_line_range(cmd: &str) -> Option<String> {
@@ -712,7 +812,7 @@ fn rewrite_segment(
     seg: &str,
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
-) -> Option<String> {
+) -> Option<RewriteResult> {
     rewrite_segment_inner(seg, excluded, transparent_prefixes, 0)
 }
 
@@ -728,7 +828,7 @@ fn rewrite_segment_inner(
     excluded: &[ExcludePattern],
     transparent_prefixes: &[String],
     depth: usize,
-) -> Option<String> {
+) -> Option<RewriteResult> {
     let trimmed = seg.trim();
     if trimmed.is_empty() {
         return None;
@@ -751,7 +851,10 @@ fn rewrite_segment_inner(
         }
         let rewritten =
             rewrite_segment_inner(rest_after_env, excluded, transparent_prefixes, depth + 1)?;
-        return Some(format!("{}{}", env_prefix, rewritten));
+        return Some(RewriteResult {
+            command: format!("{}{}", env_prefix, rewritten.command),
+            requires_ask: rewritten.requires_ask,
+        });
     }
 
     for &prefix in BUILTIN_TRANSPARENT_PREFIXES {
@@ -759,8 +862,12 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1).map(
+                |rewritten| RewriteResult {
+                    command: format!("{} {}", prefix, rewritten.command),
+                    requires_ask: rewritten.requires_ask,
+                },
+            );
         }
     }
 
@@ -771,22 +878,40 @@ fn rewrite_segment_inner(
             if rest.is_empty() {
                 return None;
             }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1).map(
+                |rewritten| RewriteResult {
+                    command: format!("{} {}", prefix, rewritten.command),
+                    requires_ask: rewritten.requires_ask,
+                },
+            );
         }
     }
 
-    // Strip trailing stderr/stdout redirects before matching (#530)
-    // e.g. "git status 2>&1" → match "git status", re-append " 2>&1"
-    let (cmd_part, redirect_suffix) = strip_trailing_redirects(trimmed);
+    // Split trailing output-routing suffixes before matching (#530). File
+    // targets can be rewritten but must force ask; input redirects remain in
+    // `cmd_part` and are rejected below.
+    let suffix = split_rewrite_suffix(trimmed);
+    let cmd_part = suffix.core;
+    let redirect_suffix = suffix.suffix;
+    let requires_ask = suffix.safety == SuffixSafety::AskOnly;
 
     // Already RTK — pass through unchanged
     if cmd_part.starts_with("rtk ") || cmd_part == "rtk" {
-        return Some(trimmed.to_string());
+        return Some(RewriteResult {
+            command: trimmed.to_string(),
+            requires_ask,
+        });
+    }
+
+    if contains_unhandled_redirect(cmd_part) {
+        return None;
     }
 
     if cmd_part.starts_with("head -") || cmd_part.starts_with("tail ") {
-        return rewrite_line_range(cmd_part).map(|r| format!("{}{}", r, redirect_suffix));
+        return rewrite_line_range(cmd_part).map(|r| RewriteResult {
+            command: format!("{}{}", r, redirect_suffix),
+            requires_ask,
+        });
     }
 
     // Most cat flags (-v, -A, -e, -t, -s, -b, --show-all, etc.) have different
@@ -824,7 +949,11 @@ fn rewrite_segment_inner(
                 parts.global_segment, parts.run_segment
             )
         };
-        return Some(rewritten);
+        return Some(if requires_ask {
+            RewriteResult::ask_only(format!("{}{}", rewritten, redirect_suffix))
+        } else {
+            RewriteResult::auto_allow(format!("{}{}", rewritten, redirect_suffix))
+        });
     }
 
     // #196: gh with --json/--jq/--template produces structured output that
@@ -847,7 +976,11 @@ fn rewrite_segment_inner(
             } else {
                 format!("{} {}{}", rule.rtk_cmd, rest, redirect_suffix)
             };
-            return Some(rewritten);
+            return Some(if requires_ask {
+                RewriteResult::ask_only(rewritten)
+            } else {
+                RewriteResult::auto_allow(rewritten)
+            });
         }
     }
 
@@ -876,6 +1009,10 @@ mod tests {
 
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
+    }
+
+    fn rewrite_policy_no_prefixes(cmd: &str) -> Option<RewriteResult> {
+        super::rewrite_command_with_policy(cmd, &[], &[])
     }
 
     #[test]
@@ -1482,11 +1619,10 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_pipe_first_only() {
-        // After a pipe, the filter command stays raw
+    fn test_rewrite_pipe_content_sensitive_consumer_skipped() {
         assert_eq!(
             rewrite_command_no_prefixes("git log -10 | grep feat", &[]),
-            Some("rtk git log -10 | grep feat".into())
+            None
         );
     }
 
@@ -1498,6 +1634,51 @@ mod tests {
             rewrite_command_no_prefixes("find . -name '*.rs' | xargs grep 'fn run'", &[]),
             None
         );
+    }
+
+    #[test]
+    fn test_pipe_lhs_stays_raw_for_semantic_consumers() {
+        // Issue #1560: RTK summaries/compression can silently change the bytes
+        // seen by downstream tools such as grep and head-with-file.
+        // grep/head-with-file/cat-flags inspect output semantics, so the pipe
+        // input must stay raw even though display-bounding tails can rewrite.
+        for cmd in [
+            "ps aux | grep python | grep -v grep",
+            "git log -10 | grep feat",
+            "cargo test | tee /tmp/rtk-test.log",
+            "cargo test | head -5 src/lib.rs",
+            "cargo test | cat -n",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                None,
+                "{cmd} should keep semantic pipe input raw"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pipe_lhs_rewrites_when_tail_accepts_filtered_output() {
+        // These pipe tails are used to bound or copy display output, so the
+        // producer can still use RTK's filtered output.
+        for (cmd, rewritten) in [
+            ("cargo test | head -5", "rtk cargo test | head -5"),
+            (
+                "cargo test | /usr/bin/head -5",
+                "rtk cargo test | /usr/bin/head -5",
+            ),
+            (
+                "cargo test 2>&1 | tail -50",
+                "rtk cargo test 2>&1 | tail -50",
+            ),
+            ("cargo test | cat", "rtk cargo test | cat"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(rewritten.into()),
+                "{cmd} should rewrite before pipe tails that accept filtered output"
+            );
+        }
     }
 
     #[test]
@@ -1673,6 +1854,8 @@ mod tests {
 
     #[test]
     fn test_rewrite_redirect_2_gt_amp_1_with_pipe() {
+        // This pipe tail accepts RTK-filtered output, so the redirect suffix is
+        // still preserved when the producer is rewritten.
         assert_eq!(
             rewrite_command_no_prefixes("cargo test 2>&1 | head", &[]),
             Some("rtk cargo test 2>&1 | head".into())
@@ -1709,6 +1892,39 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("cargo test &>/dev/null", &[]),
             Some("rtk cargo test &>/dev/null".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_file_output_redirect_requires_ask_policy() {
+        let result = rewrite_policy_no_prefixes("git status > /tmp/rtk-status.txt")
+            .expect("supported command with output redirect should rewrite");
+        assert_eq!(result.command, "rtk git status > /tmp/rtk-status.txt");
+        assert!(
+            result.requires_ask,
+            "file-target output redirects must never auto-allow"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_file_output_redirect_before_safe_pipe_requires_ask_policy() {
+        let result = rewrite_policy_no_prefixes("cargo test >> /tmp/rtk-test.log 2>&1 | tail -50")
+            .expect("safe display pipe should not block producer rewrite");
+        assert_eq!(
+            result.command,
+            "rtk cargo test >> /tmp/rtk-test.log 2>&1 | tail -50"
+        );
+        assert!(
+            result.requires_ask,
+            "file-target output suffix before a safe pipe tail must force ask"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_input_redirect_is_not_recovered_as_suffix() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git status < /tmp/input", &[]),
+            None
         );
     }
 
@@ -3339,18 +3555,19 @@ mod tests {
 
     #[test]
     fn test_rewrite_compound_pipe_raw_filter() {
-        // Pipe: rewrite first segment only, pass through rest unchanged
+        // #1560: LHS of pipe stays raw — `rtk cargo test` would compress output.
         assert_eq!(
             rewrite_command_no_prefixes("cargo test | grep FAILED", &[]),
-            Some("rtk cargo test | grep FAILED".into())
+            None
         );
     }
 
     #[test]
     fn test_rewrite_compound_pipe_git_grep() {
+        // #1560: LHS of pipe stays raw — `rtk git log` would compress output.
         assert_eq!(
             rewrite_command_no_prefixes("git log -10 | grep feat", &[]),
-            Some("rtk git log -10 | grep feat".into())
+            None
         );
     }
 
@@ -4079,56 +4296,42 @@ mod tests {
     }
 
     // --- Pipe + operator rewrite ---
-
     #[test]
-    fn test_rewrite_pipe_then_and() {
-        assert_eq!(
-            rewrite_command_no_prefixes("git log | head -5 && git stash", &[]),
-            Some("rtk git log | head -5 && rtk git stash".into())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_pipe_then_semicolon() {
-        assert_eq!(
-            rewrite_command_no_prefixes("cargo test | head; git status", &[]),
-            Some("rtk cargo test | head; rtk git status".into())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_pipe_then_or() {
-        assert_eq!(
-            rewrite_command_no_prefixes("cargo test | grep FAIL || git stash", &[]),
-            Some("rtk cargo test | grep FAIL || rtk git stash".into())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_env_pipe_then_and() {
-        assert_eq!(
-            rewrite_command_no_prefixes(
-                "RUST_BACKTRACE=1 cargo test 2>&1 | grep FAILED && git stash",
-                &[]
+    fn test_rewrite_resumes_after_pipe_group_operator() {
+        // Apply the pipe-tail policy to the pipe group, then resume rewriting
+        // independent commands after &&, ||, or ;.
+        for (cmd, rewritten) in [
+            (
+                "git log | head -5 && git stash",
+                "rtk git log | head -5 && rtk git stash",
             ),
-            Some("RUST_BACKTRACE=1 rtk cargo test 2>&1 | grep FAILED && rtk git stash".into())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_and_then_pipe() {
-        assert_eq!(
-            rewrite_command_no_prefixes("git status && cargo test | grep FAIL", &[]),
-            Some("rtk git status && rtk cargo test | grep FAIL".into())
-        );
-    }
-
-    #[test]
-    fn test_rewrite_multi_pipe_then_and() {
-        assert_eq!(
-            rewrite_command_no_prefixes("git log | head | tail && git status", &[]),
-            Some("rtk git log | head | tail && rtk git status".into())
-        );
+            (
+                "cargo test | head; git status",
+                "rtk cargo test | head; rtk git status",
+            ),
+            (
+                "cargo test | grep FAIL || git stash",
+                "cargo test | grep FAIL || rtk git stash",
+            ),
+            (
+                "RUST_BACKTRACE=1 cargo test 2>&1 | grep FAILED && git stash",
+                "RUST_BACKTRACE=1 cargo test 2>&1 | grep FAILED && rtk git stash",
+            ),
+            (
+                "git status && cargo test | grep FAIL",
+                "rtk git status && cargo test | grep FAIL",
+            ),
+            (
+                "git log | head | tail && git status",
+                "rtk git log | head | tail && rtk git status",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(rewritten.into()),
+                "{cmd} should preserve pipe semantics and rewrite later simple commands"
+            );
+        }
     }
 
     // --- line-continuation handling (issue #1564) -------------------
@@ -4192,6 +4395,34 @@ mod tests {
         assert_eq!(
             collapse_line_continuations("git diff HEAD~1"),
             std::borrow::Cow::<str>::Borrowed("git diff HEAD~1"),
+        );
+    }
+
+    #[test]
+    fn test_already_rtk_fastpath_uses_lexer_boundaries() {
+        // PR #536 / issue #361 edge case: quoted operators and fd redirects
+        // are still simple commands, so the already-rtk fast path must use the
+        // lexer rather than raw substring checks.
+        for cmd in [
+            r#"rtk git commit -m "Fix && Bug""#,
+            r#"rtk git commit -m "a || b""#,
+            r#"rtk git commit -m "end; here""#,
+            r#"rtk git commit -m "left | right""#,
+            r#"rtk git commit -m "x & y""#,
+            r#"rtk git commit -m 'Fix && Bug'"#,
+            "rtk cargo test 2>&1",
+            "rtk cargo test &>/dev/null",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(cmd.to_string()),
+                "{cmd:?} should use the already-rtk fast path"
+            );
+        }
+
+        assert_eq!(
+            rewrite_command_no_prefixes("rtk git status && cargo test", &[]),
+            Some("rtk git status && rtk cargo test".to_string())
         );
     }
 }

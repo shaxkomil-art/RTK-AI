@@ -1,6 +1,7 @@
 //! Translates a raw shell command into its RTK-optimized equivalent.
 
 use super::permissions::{check_command, PermissionVerdict};
+use crate::discover::lexer::{first_unattestable_construct, UnattestableConstruct};
 use crate::discover::registry;
 use std::io::Write;
 
@@ -46,20 +47,36 @@ enum RewriteOutcome {
 
 fn evaluate(cmd: &str, excluded: &[String], transparent_prefixes: &[String]) -> RewriteOutcome {
     let verdict = check_command(cmd);
+    evaluate_with_verdict(cmd, excluded, transparent_prefixes, verdict)
+}
 
+fn evaluate_with_verdict(
+    cmd: &str,
+    excluded: &[String],
+    transparent_prefixes: &[String],
+    verdict: PermissionVerdict,
+) -> RewriteOutcome {
     if verdict == PermissionVerdict::Deny {
         return RewriteOutcome::Deny;
     }
 
-    if crate::discover::lexer::contains_unattestable_construct(cmd) {
+    let unattestable = first_unattestable_construct(cmd);
+    if unattestable == Some(UnattestableConstruct::Substitution) {
         return RewriteOutcome::Passthrough;
     }
 
-    match registry::rewrite_command(cmd, excluded, transparent_prefixes) {
-        Some(rewritten) => match verdict {
-            PermissionVerdict::Allow => RewriteOutcome::Allow(rewritten),
-            _ => RewriteOutcome::Ask(rewritten),
-        },
+    match registry::rewrite_command_with_policy(cmd, excluded, transparent_prefixes) {
+        Some(rewrite) => {
+            if rewrite.requires_ask
+                || unattestable == Some(UnattestableConstruct::FileTargetRedirect)
+            {
+                RewriteOutcome::Ask(rewrite.command)
+            } else if verdict == PermissionVerdict::Allow {
+                RewriteOutcome::Allow(rewrite.command)
+            } else {
+                RewriteOutcome::Ask(rewrite.command)
+            }
+        }
         None => RewriteOutcome::Passthrough,
     }
 }
@@ -91,54 +108,119 @@ mod tests {
     }
 
     mod unattestable_passthrough {
-        use super::super::{evaluate, RewriteOutcome};
+        use super::super::{evaluate_with_verdict, RewriteOutcome};
+        use crate::hooks::permissions::PermissionVerdict;
 
         #[test]
-        fn test_backtick_substitution_passthrough() {
+        fn test_unattestable_constructs_passthrough_under_default_verdict() {
+            for (case, cmd) in [
+                ("backtick substitution", "git status `rm -rf /tmp/x`"),
+                ("dollar substitution", "git status $(rm -rf /tmp/x)"),
+                (
+                    "double-quoted substitution",
+                    "git log --pretty=\"$(rm -rf /tmp/x)\"",
+                ),
+            ] {
+                assert_eq!(
+                    evaluate_with_verdict(cmd, &[], &[], PermissionVerdict::Default),
+                    RewriteOutcome::Passthrough,
+                    "{case} should pass through without consulting local permission files: {cmd}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_file_target_redirect_rewrites_as_ask_under_default_verdict() {
+            for (cmd, rewritten) in [
+                (
+                    "git status > /tmp/rtk-status.txt",
+                    "rtk git status > /tmp/rtk-status.txt",
+                ),
+                (
+                    "cargo test >> /tmp/rtk-test.log",
+                    "rtk cargo test >> /tmp/rtk-test.log",
+                ),
+                (
+                    "cargo test >> /tmp/rtk-test.log 2>&1 | tail -50",
+                    "rtk cargo test >> /tmp/rtk-test.log 2>&1 | tail -50",
+                ),
+            ] {
+                assert_eq!(
+                    evaluate_with_verdict(cmd, &[], &[], PermissionVerdict::Default),
+                    RewriteOutcome::Ask(rewritten.to_string()),
+                    "{cmd} should recover a rewrite but still require approval"
+                );
+            }
+        }
+
+        #[test]
+        fn test_file_target_redirect_never_auto_allows() {
             assert_eq!(
-                evaluate("git status `rm -rf /tmp/x`", &[], &[]),
-                RewriteOutcome::Passthrough
+                evaluate_with_verdict(
+                    "git status > /tmp/rtk-status.txt",
+                    &[],
+                    &[],
+                    PermissionVerdict::Allow,
+                ),
+                RewriteOutcome::Ask("rtk git status > /tmp/rtk-status.txt".into()),
+                "file-target redirects must not become auto-allow rewrites"
             );
         }
 
         #[test]
-        fn test_dollar_substitution_passthrough() {
+        fn test_input_redirect_stays_passthrough() {
             assert_eq!(
-                evaluate("git status $(rm -rf /tmp/x)", &[], &[]),
-                RewriteOutcome::Passthrough
+                evaluate_with_verdict(
+                    "cat < /tmp/rtk-input.txt",
+                    &[],
+                    &[],
+                    PermissionVerdict::Default,
+                ),
+                RewriteOutcome::Passthrough,
+                "input redirects are not a safe output suffix to reattach"
             );
         }
 
         #[test]
-        fn test_double_quoted_substitution_passthrough() {
+        fn test_deny_still_wins_for_file_target_redirect() {
             assert_eq!(
-                evaluate("git log --pretty=\"$(rm -rf /tmp/x)\"", &[], &[]),
-                RewriteOutcome::Passthrough
+                evaluate_with_verdict(
+                    "git status > /tmp/rtk-status.txt",
+                    &[],
+                    &[],
+                    PermissionVerdict::Deny,
+                ),
+                RewriteOutcome::Deny
             );
         }
 
         #[test]
-        fn test_file_redirect_passthrough() {
+        fn test_default_verdict_still_rewrites_attestable_commands() {
+            for (case, cmd) in [
+                ("plain command", "git status"),
+                ("fd dup redirect", "git status 2>&1"),
+            ] {
+                assert!(
+                    matches!(
+                        evaluate_with_verdict(cmd, &[], &[], PermissionVerdict::Default),
+                        RewriteOutcome::Ask(_)
+                    ),
+                    "{case} should still rewrite with an ask/default verdict: {cmd}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_explicit_deny_still_wins_before_passthrough() {
             assert_eq!(
-                evaluate("git log > /tmp/out.txt", &[], &[]),
-                RewriteOutcome::Passthrough
+                evaluate_with_verdict(
+                    "git status $(rm -rf /tmp/x)",
+                    &[],
+                    &[],
+                    PermissionVerdict::Deny,
+                ),
+                RewriteOutcome::Deny,
             );
-        }
-
-        #[test]
-        fn test_fd_dup_redirect_still_rewrites() {
-            assert!(matches!(
-                evaluate("git status 2>&1", &[], &[]),
-                RewriteOutcome::Ask(_)
-            ));
-        }
-
-        #[test]
-        fn test_plain_command_still_rewrites() {
-            assert!(matches!(
-                evaluate("git status", &[], &[]),
-                RewriteOutcome::Ask(_)
-            ));
         }
     }
 

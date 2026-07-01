@@ -272,19 +272,48 @@ fn flush_arg(tokens: &mut Vec<ParsedToken>, current: &mut String, offset: usize)
     }
 }
 
-/// True for constructs the permission gate can't decompose, so they must never
-/// be auto-allowed: command/process substitution, or a real file-target redirect
-/// (fd-dup like `2>&1` and `/dev/null` are exempt). Separators and subshells are
-/// handled by [`split_for_permissions`], not flagged here.
-pub fn contains_unattestable_construct(cmd: &str) -> bool {
+/// Returns `true` when `cmd` contains a shell boundary that changes command
+/// sequencing or routing outside quoted strings.
+pub fn contains_compound_boundary(cmd: &str) -> bool {
+    tokenize(cmd).iter().any(is_compound_boundary_token)
+}
+
+fn is_compound_boundary_token(token: &ParsedToken) -> bool {
+    matches!(token.kind, TokenKind::Operator | TokenKind::Pipe)
+        || (token.kind == TokenKind::Shellism && token.value == "&")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattestableConstruct {
+    Substitution,
+    FileTargetRedirect,
+}
+
+/// Returns the first construct the permission gate can't decompose. These
+/// constructs must never be auto-allowed: command/process substitution, or a
+/// real file-target redirect (fd-dup like `2>&1` and `/dev/null` are exempt).
+/// Separators and subshells are handled by [`split_for_permissions`], not
+/// flagged here.
+pub fn first_unattestable_construct(cmd: &str) -> Option<UnattestableConstruct> {
     if contains_substitution(cmd) {
-        return true;
+        return Some(UnattestableConstruct::Substitution);
     }
     let tokens = tokenize(cmd);
-    tokens
+    if tokens
         .iter()
         .enumerate()
         .any(|(i, tok)| tok.kind == TokenKind::Redirect && redirect_has_file_target(&tokens, i))
+    {
+        Some(UnattestableConstruct::FileTargetRedirect)
+    } else {
+        None
+    }
+}
+
+/// True for constructs the permission gate can't decompose, so they must never
+/// be auto-allowed.
+pub fn contains_unattestable_construct(cmd: &str) -> bool {
+    first_unattestable_construct(cmd).is_some()
 }
 
 /// Quote-aware: bash runs backtick/`$(...)` unquoted and inside double quotes,
@@ -316,13 +345,18 @@ fn contains_substitution(cmd: &str) -> bool {
 
 // `>&N`/`>&-` (and `N>&M`) is fd-dup/close; bare `>&` before a word is
 // `>word 2>&1` — a file target.
+pub(super) fn redirect_is_fd_dup_or_close(value: &str) -> bool {
+    let Some(pos) = value.find(">&") else {
+        return false;
+    };
+    let tail = &value[pos + 2..];
+    !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
 fn redirect_has_file_target(tokens: &[ParsedToken], i: usize) -> bool {
     let value = &tokens[i].value;
-    if let Some(pos) = value.find(">&") {
-        let tail = &value[pos + 2..];
-        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit() || c == '-') {
-            return false;
-        }
+    if redirect_is_fd_dup_or_close(value) {
+        return false;
     }
     match tokens.get(i + 1) {
         Some(next) if next.kind == TokenKind::Arg => next.value != "/dev/null",
@@ -376,7 +410,7 @@ pub fn split_for_permissions(cmd: &str) -> Vec<&str> {
 /// respecting quoted strings via the lexer.
 ///
 /// When `stop_at_pipe` is true, returns only segments before the first `|`
-/// (used by command rewriting — only the left side of a pipe gets rewritten).
+/// (used by discovery paths that should not classify pipe consumers as rewrites).
 /// When false, splits through pipes too (used by permission checking —
 /// every segment must be validated).
 pub fn split_on_operators(cmd: &str, stop_at_pipe: bool) -> Vec<&str> {
@@ -933,6 +967,58 @@ mod tests {
             .iter()
             .any(|t| t.kind == TokenKind::Shellism && t.value == "&"));
         assert!(tokens.iter().any(|t| t.kind == TokenKind::Redirect));
+    }
+
+    #[test]
+    fn test_compound_boundary_ignores_quoted_operator_text() {
+        for cmd in [
+            r#"git commit -m "Fix && Bug""#,
+            r#"git commit -m "a || b""#,
+            r#"git commit -m "end; here""#,
+            r#"git commit -m "left | right""#,
+            r#"git commit -m "x & y""#,
+            r#"git commit -m 'Fix && Bug'"#,
+        ] {
+            assert!(
+                !contains_compound_boundary(cmd),
+                "{cmd:?} should not contain a shell boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_boundary_detects_unquoted_shell_boundaries() {
+        for cmd in [
+            "git add . && cargo test",
+            "cmd1 || cmd2",
+            "cmd1 ; cmd2",
+            "git log | head",
+            "cargo test & git status",
+            "sleep 1 &",
+        ] {
+            assert!(
+                contains_compound_boundary(cmd),
+                "{cmd:?} should contain a shell boundary"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compound_boundary_preserves_redirect_semantics() {
+        for cmd in [
+            "cargo test 2>&1",
+            "cargo test 1>&2",
+            "cargo test 2>&-",
+            "cargo test >&2",
+            "cargo test &>/dev/null",
+            "cargo test &>>/tmp/rtk.log",
+            r#"echo \&"#,
+        ] {
+            assert!(
+                !contains_compound_boundary(cmd),
+                "{cmd:?} should be a simple command for compound routing"
+            );
+        }
     }
 
     #[test]
