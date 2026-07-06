@@ -107,7 +107,7 @@ fn detect_format(v: &Value) -> HookFormat {
     HookFormat::PassThrough
 }
 
-fn get_rewritten(cmd: &str) -> Option<String> {
+pub(crate) fn get_rewritten(cmd: &str) -> Option<String> {
     if has_heredoc(cmd) {
         return None;
     }
