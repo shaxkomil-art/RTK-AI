@@ -37,6 +37,7 @@ const RTK_SLIM_CODEX: &str = include_str!("../../hooks/codex/rtk-awareness.md");
 /// trailing markdown-filename reference differ between agents that reuse this
 /// format (e.g. CodeBuddy). Agents with a distinct format (Codex) ship
 /// their own `rtk-awareness.md`.
+#[allow(dead_code)]
 fn rtk_awareness_for_agent(agent_name: &str, md_filename: &str) -> String {
     RTK_SLIM
         .replace("Claude Code", agent_name)
@@ -4315,7 +4316,9 @@ pub fn run_codebuddy_mode(
     patch_mode: PatchMode,
     ctx: InitContext,
 ) -> Result<()> {
-    let InitContext { dry_run, .. } = ctx;
+    let InitContext {
+        dry_run, verbose: _, ..
+    } = ctx;
     if !global {
         anyhow::bail!("CodeBuddy support is global-only. Use: rtk init -g --agent codebuddy");
     }
@@ -4330,11 +4333,16 @@ pub fn run_codebuddy_mode(
         })?;
     }
 
-    // 1. Install CODEBUDDY.md (RTK awareness for CodeBuddy)
+    // 1. Write RTK.md (slim awareness, same as Claude)
+    if !hook_only {
+        let rtk_md_path = codebuddy_dir.join(RTK_MD);
+        write_if_changed(&rtk_md_path, RTK_SLIM, RTK_MD, ctx)?;
+    }
+
+    // 2. Patch CODEBUDDY.md (add @RTK.md reference, migrate old blocks)
     if !hook_only {
         let codebuddy_md_path = codebuddy_dir.join(CODEBUDDY_MD);
-        let content = rtk_awareness_for_agent("CodeBuddy", CODEBUDDY_MD);
-        write_if_changed(&codebuddy_md_path, &content, CODEBUDDY_MD, ctx)?;
+        patch_claude_md(&codebuddy_md_path, ctx)?;
     }
 
     // 2. Patch ~/.codebuddy/settings.json with the PreToolUse hook
@@ -4345,6 +4353,10 @@ pub fn run_codebuddy_mode(
     } else {
         println!("\nCodeBuddy hook installed (global).\n");
         if !hook_only {
+            println!(
+                "  RTK.md:       {}",
+                codebuddy_dir.join(RTK_MD).display()
+            );
             println!(
                 "  CODEBUDDY.md: {}",
                 codebuddy_dir.join(CODEBUDDY_MD).display()
@@ -4374,23 +4386,117 @@ pub fn run_codebuddy_mode(
 /// Returns the list of human-readable removal descriptions (empty if nothing
 /// was found). Does not print anything except dry-run notices.
 fn uninstall_codebuddy_at(codebuddy_dir: &Path, ctx: InitContext) -> Result<Vec<String>> {
-    let InitContext { dry_run, .. } = ctx;
+    let InitContext { dry_run, verbose } = ctx;
     let mut removed = Vec::new();
 
-    // Remove CODEBUDDY.md
-    let codebuddy_md = codebuddy_dir.join(CODEBUDDY_MD);
-    if codebuddy_md.exists() {
+    // Remove RTK.md
+    let rtk_md_path = codebuddy_dir.join(RTK_MD);
+    if rtk_md_path.exists() {
         if dry_run {
             println!(
-                "[dry-run] would remove CODEBUDDY.md: {}",
-                codebuddy_md.display()
+                "[dry-run] would remove RTK.md: {}",
+                rtk_md_path.display()
             );
         } else {
             // nosemgrep: filesystem-deletion
-            fs::remove_file(&codebuddy_md)
-                .with_context(|| format!("Failed to remove {}", codebuddy_md.display()))?;
+            fs::remove_file(&rtk_md_path)
+                .with_context(|| format!("Failed to remove RTK.md: {}", rtk_md_path.display()))?;
         }
-        removed.push(format!("CODEBUDDY.md: {}", codebuddy_md.display()));
+        removed.push(format!("RTK.md: {}", rtk_md_path.display()));
+    }
+
+    // Remove @RTK.md reference from CODEBUDDY.md
+    let codebuddy_md_path = codebuddy_dir.join(CODEBUDDY_MD);
+    if codebuddy_md_path.exists() {
+        let content = fs::read_to_string(&codebuddy_md_path)
+            .with_context(|| {
+                format!(
+                    "Failed to read {}: {}",
+                    CODEBUDDY_MD,
+                    codebuddy_md_path.display()
+                )
+            })?;
+
+        let mut changed = false;
+        let mut working_content = content.clone();
+
+        if working_content.contains(RTK_MD_REF) {
+            let new_content = working_content
+                .lines()
+                .filter(|line| !line.trim().starts_with(RTK_MD_REF))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            working_content = clean_double_blanks(&new_content);
+            changed = true;
+            removed.push(format!(
+                "{}: removed @RTK.md reference",
+                CODEBUDDY_MD
+            ));
+        }
+
+        if working_content.contains(RTK_BLOCK_START) {
+            let (cleaned, did_remove) = remove_rtk_block(&working_content);
+            if did_remove {
+                working_content = cleaned;
+                changed = true;
+                removed.push(format!(
+                    "{}: removed rtk-instructions block",
+                    CODEBUDDY_MD
+                ));
+            }
+        }
+
+        if changed {
+            let trimmed = working_content.trim();
+            if trimmed.is_empty() {
+                if dry_run {
+                    println!(
+                        "[dry-run] would remove {} (empty after cleanup): {}",
+                        CODEBUDDY_MD,
+                        codebuddy_md_path.display()
+                    );
+                } else {
+                    // nosemgrep: filesystem-deletion
+                    fs::remove_file(&codebuddy_md_path).with_context(|| {
+                        format!(
+                            "Failed to remove empty {}: {}",
+                            CODEBUDDY_MD,
+                            codebuddy_md_path.display()
+                        )
+                    })?;
+                }
+                removed.retain(|r| !r.starts_with(CODEBUDDY_MD));
+                removed.push(format!(
+                    "{}: removed (was empty after cleanup)",
+                    CODEBUDDY_MD
+                ));
+            } else if dry_run {
+                println!(
+                    "[dry-run] would update {}: {}",
+                    CODEBUDDY_MD,
+                    codebuddy_md_path.display()
+                );
+                if verbose > 0 {
+                    println!("[dry-run] content:\n{}", working_content);
+                }
+            } else {
+                fs::write(&codebuddy_md_path, &working_content).with_context(|| {
+                    format!(
+                        "Failed to write {}: {}",
+                        CODEBUDDY_MD,
+                        codebuddy_md_path.display()
+                    )
+                })?;
+                if verbose > 0 {
+                    eprintln!(
+                        "Updated {}: {}",
+                        CODEBUDDY_MD,
+                        codebuddy_md_path.display()
+                    );
+                }
+            }
+        }
     }
 
     // Remove RTK hook from settings.json
@@ -7161,7 +7267,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let dir = temp.path();
 
-        fs::write(dir.join(CODEBUDDY_MD), "rtk awareness").unwrap();
+        // Write RTK.md (will be removed)
+        fs::write(dir.join(RTK_MD), "rtk awareness").unwrap();
+        // Write CODEBUDDY.md with @RTK.md reference (reference will be removed, file kept if has other content)
+        fs::write(dir.join(CODEBUDDY_MD), "my rules\n\n@RTK.md\n").unwrap();
         let settings = dir.join(SETTINGS_JSON);
         fs::write(
             &settings,
@@ -7178,10 +7287,15 @@ mod tests {
 
         let removed = uninstall_codebuddy_at(dir, InitContext::default()).unwrap();
 
-        assert_eq!(removed.len(), 2);
-        assert!(!dir.join(CODEBUDDY_MD).exists());
-        let content = fs::read_to_string(&settings).unwrap();
-        assert!(!content.contains(CODEBUDDY_HOOK_COMMAND));
+        assert_eq!(removed.len(), 3);
+        assert!(!dir.join(RTK_MD).exists());
+        // CODEBUDDY.md still exists but @RTK.md reference was removed
+        assert!(dir.join(CODEBUDDY_MD).exists());
+        let codebuddy_md_content = fs::read_to_string(dir.join(CODEBUDDY_MD)).unwrap();
+        assert!(!codebuddy_md_content.contains(RTK_MD_REF));
+        assert!(codebuddy_md_content.contains("my rules"));
+        let settings_content = fs::read_to_string(&settings).unwrap();
+        assert!(!settings_content.contains(CODEBUDDY_HOOK_COMMAND));
     }
 
     #[test]
