@@ -438,6 +438,80 @@ fn run_claude_inner(input: &str) -> Option<String> {
     }
 }
 
+// ── CodeBuddy native hook ─────────────────────────────────
+
+/// Run the CodeBuddy PreToolUse hook natively.
+///
+/// CodeBuddy uses the same hook JSON protocol as Claude Code
+/// (`tool_input.command` + `PreToolUse` event), but the rewrite field
+/// is `modifiedInput` instead of Claude's `updatedInput`. Delegating
+/// to `run_claude` would emit the wrong field name and silently
+/// drop every rewrite, so we keep a dedicated path here.
+pub fn run_codebuddy() -> Result<()> {
+    let input = read_stdin_limited()?;
+
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let v: Value = match serde_json::from_str(input) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "[rtk hook] Failed to parse JSON input: {e}");
+            return Ok(());
+        }
+    };
+
+    let cmd = match v
+        .pointer("/tool_input/command")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => c.to_string(),
+        None => return Ok(()),
+    };
+
+    let verdict = permissions::check_command(&cmd);
+    if verdict == PermissionVerdict::Deny {
+        audit_log("deny", &cmd, "");
+        let output = json!({
+            "hookSpecificOutput": {
+                "hookEventName": PRE_TOOL_USE_KEY,
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "Blocked by RTK permission rule"
+            }
+        });
+        let _ = writeln!(io::stdout(), "{output}");
+        return Ok(());
+    }
+
+    let rewritten = match get_rewritten(&cmd) {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+
+    // Allow (explicit rule matched): auto-allow the rewritten command.
+    // Ask/Default (no allow rule matched): rewrite but let CodeBuddy prompt.
+    let decision = match verdict {
+        PermissionVerdict::Allow => "allow",
+        _ => "ask",
+    };
+
+    audit_log(decision, &cmd, &rewritten);
+
+    let output = json!({
+        "hookSpecificOutput": {
+            "hookEventName": PRE_TOOL_USE_KEY,
+            "permissionDecision": decision,
+            "permissionDecisionReason": "RTK auto-rewrite",
+            "modifiedInput": { "command": rewritten }
+        }
+    });
+    let _ = writeln!(io::stdout(), "{output}");
+    Ok(())
+}
+
 // ── Cursor native hook ─────────────────────────────────────────
 
 /// Cursor on Windows ships hook payloads with one or more leading
