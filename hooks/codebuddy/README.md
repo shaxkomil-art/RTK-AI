@@ -38,10 +38,15 @@ The hook responds with:
 {
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
-    "updatedInput": { "command": "rtk git status" }
+    "permissionDecision": "allow",
+    "permissionDecisionReason": "RTK auto-rewrite",
+    "modifiedInput": { "command": "rtk git status" }
   }
 }
 ```
+
+`permissionDecision` is `"allow"`, `"deny"`, or `"ask"`. `modifiedInput` is a
+partial override applied to `tool_input` before the tool runs.
 
 ## Protocol stability
 

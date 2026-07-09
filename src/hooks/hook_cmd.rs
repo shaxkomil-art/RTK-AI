@@ -472,44 +472,63 @@ pub fn run_codebuddy() -> Result<()> {
         None => return Ok(()),
     };
 
-    let verdict = permissions::check_command(&cmd);
-    if verdict == PermissionVerdict::Deny {
-        audit_log("deny", &cmd, "");
-        let output = json!({
-            "hookSpecificOutput": {
-                "hookEventName": PRE_TOOL_USE_KEY,
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by RTK permission rule"
-            }
-        });
-        let _ = writeln!(io::stdout(), "{output}");
-        return Ok(());
-    }
+    // Use CodeBuddy's own permission settings, not Claude's.
+    let decision = decide_hook_action(&cmd, permissions::Host::CodeBuddy);
 
-    let rewritten = match get_rewritten(&cmd) {
-        Some(r) => r,
-        None => return Ok(()),
-    };
-
-    // Allow (explicit rule matched): auto-allow the rewritten command.
-    // Ask/Default (no allow rule matched): rewrite but let CodeBuddy prompt.
-    let decision = match verdict {
-        PermissionVerdict::Allow => "allow",
-        _ => "ask",
-    };
-
-    audit_log(decision, &cmd, &rewritten);
-
-    let output = json!({
-        "hookSpecificOutput": {
-            "hookEventName": PRE_TOOL_USE_KEY,
-            "permissionDecision": decision,
-            "permissionDecisionReason": "RTK auto-rewrite",
-            "modifiedInput": { "command": rewritten }
+    match decision {
+        HookDecision::Deny => {
+            audit_log("deny", &cmd, "");
+            let output = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "Blocked by RTK permission rule"
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+            Ok(())
         }
-    });
-    let _ = writeln!(io::stdout(), "{output}");
-    Ok(())
+        HookDecision::Defer => Ok(()),
+        HookDecision::AllowRewrite(r) => {
+            audit_log("allow", &cmd, &r);
+            let modified_input = build_modified_input(&v, r);
+            let output = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "RTK auto-rewrite",
+                    "modifiedInput": modified_input
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+            Ok(())
+        }
+        HookDecision::AskRewrite(r) => {
+            audit_log("ask", &cmd, &r);
+            let modified_input = build_modified_input(&v, r);
+            let output = json!({
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "ask",
+                    "permissionDecisionReason": "RTK auto-rewrite",
+                    "modifiedInput": modified_input
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+            Ok(())
+        }
+    }
+}
+
+/// Build a `modifiedInput` object by cloning the original `tool_input`
+/// and overriding the `command` field. Preserves sibling fields like
+/// `timeout` and `description` that may be present in the hook payload.
+fn build_modified_input(v: &Value, rewritten: String) -> Value {
+    let mut ti = v.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+    if let Some(obj) = ti.as_object_mut() {
+        obj.insert("command".into(), Value::String(rewritten));
+    }
+    ti
 }
 
 // ── Cursor native hook ─────────────────────────────────────────

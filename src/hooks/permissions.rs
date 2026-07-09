@@ -1,4 +1,4 @@
-use super::constants::{CLAUDE_DIR, CURSOR_DIR, GEMINI_DIR, SETTINGS_JSON, SETTINGS_LOCAL_JSON};
+use super::constants::{CLAUDE_DIR, CODEBUDDY_DIR, CURSOR_DIR, GEMINI_DIR, SETTINGS_JSON, SETTINGS_LOCAL_JSON};
 use crate::core::stream::exec_capture;
 use crate::discover::lexer::split_for_permissions;
 use serde_json::Value;
@@ -32,6 +32,7 @@ pub enum Host {
     Claude,
     Cursor,
     Gemini,
+    CodeBuddy,
 }
 
 pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
@@ -39,6 +40,7 @@ pub fn check_command_for(cmd: &str, host: Host) -> PermissionVerdict {
         Host::Claude => load_permission_rules(),
         Host::Cursor => load_cursor_rules(),
         Host::Gemini => load_gemini_rules(),
+        Host::CodeBuddy => load_codebuddy_rules(),
     };
     check_command_with_rules(cmd, &deny_rules, &ask_rules, &allow_rules)
 }
@@ -183,6 +185,55 @@ fn get_settings_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Load deny, ask, and allow Bash rules from CodeBuddy settings files.
+///
+/// CodeBuddy uses the same `Bash(pattern)` syntax as Claude Code,
+/// stored under `permissions.deny` / `permissions.ask` / `permissions.allow`
+/// in `.codebuddy/settings.json` and `.codebuddy/settings.local.json`.
+fn load_codebuddy_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut deny_rules = Vec::new();
+    let mut ask_rules = Vec::new();
+    let mut allow_rules = Vec::new();
+
+    for path in get_codebuddy_settings_paths() {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<Value>(&content) else {
+            eprintln!(
+                "[rtk] warning: failed to parse permissions from {}",
+                path.display()
+            );
+            continue;
+        };
+        let Some(permissions) = json.get("permissions") else {
+            continue;
+        };
+
+        append_bash_rules(permissions.get("deny"), &mut deny_rules);
+        append_bash_rules(permissions.get("ask"), &mut ask_rules);
+        append_bash_rules(permissions.get("allow"), &mut allow_rules);
+    }
+
+    (deny_rules, ask_rules, allow_rules)
+}
+
+/// Return the ordered list of CodeBuddy settings file paths to check.
+fn get_codebuddy_settings_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if let Some(root) = find_project_root() {
+        paths.push(root.join(CODEBUDDY_DIR).join(SETTINGS_JSON));
+        paths.push(root.join(CODEBUDDY_DIR).join(SETTINGS_LOCAL_JSON));
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(CODEBUDDY_DIR).join(SETTINGS_JSON));
+        paths.push(home.join(CODEBUDDY_DIR).join(SETTINGS_LOCAL_JSON));
+    }
+
+    paths
+}
+
 fn read_json(path: &std::path::Path) -> Option<Value> {
     let content = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str::<Value>(&content) {
@@ -275,10 +326,14 @@ fn load_gemini_rules() -> (Vec<String>, Vec<String>, Vec<String>) {
 ///
 /// Falls back to `git rev-parse --show-toplevel` if not found via directory walk.
 fn find_project_root() -> Option<PathBuf> {
-    // Fast path: walk up CWD looking for .claude/ — no subprocess needed.
+    // Fast path: walk up CWD looking for a known agent config dir — no subprocess needed.
     let mut dir = std::env::current_dir().ok()?;
     loop {
-        if dir.join(CLAUDE_DIR).exists() {
+        if dir.join(CLAUDE_DIR).exists()
+            || dir.join(CODEBUDDY_DIR).exists()
+            || dir.join(CURSOR_DIR).exists()
+            || dir.join(GEMINI_DIR).exists()
+        {
             return Some(dir);
         }
         if !dir.pop() {
