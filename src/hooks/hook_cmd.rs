@@ -442,11 +442,12 @@ fn run_claude_inner(input: &str) -> Option<String> {
 
 /// Run the CodeBuddy PreToolUse hook natively.
 ///
-/// CodeBuddy uses the same hook JSON protocol as Claude Code
-/// (`tool_input.command` + `PreToolUse` event), but the rewrite field
-/// is `modifiedInput` instead of Claude's `updatedInput`. Delegating
-/// to `run_claude` would emit the wrong field name and silently
-/// drop every rewrite, so we keep a dedicated path here.
+/// CodeBuddy reuses Claude Code's hook protocol (`tool_input.command` +
+/// `PreToolUse` event) and, in practice, honors the `updatedInput`
+/// rewrite field exactly like Claude Code — not `modifiedInput` (an
+/// older doc claim that does NOT match the shipped behavior). We keep a
+/// dedicated path only because CodeBuddy consults its own permission
+/// rules; the emitted JSON shape mirrors `run_claude`.
 pub fn run_codebuddy() -> Result<()> {
     let input = read_stdin_limited()?;
 
@@ -489,29 +490,22 @@ pub fn run_codebuddy() -> Result<()> {
             Ok(())
         }
         HookDecision::Defer => Ok(()),
-        HookDecision::AllowRewrite(r) => {
-            audit_log("allow", &cmd, &r);
-            let modified_input = build_modified_input(&v, r);
+        // Both AllowRewrite and AskRewrite rewrite the command deterministically
+        // (RTK already vetted it — dangerous constructs are Deferred, not rewritten).
+        // CodeBuddy's PreToolUse hook protocol reuses Claude Code's `updatedInput`
+        // field (NOT `modifiedInput`, despite what older docs claim — confirmed by
+        // the fact that `rtk hook claude` compresses in CodeBuddy while
+        // `rtk hook codebuddy` with `modifiedInput` did not). Omit
+        // `permissionDecision` so CodeBuddy treats the rewrite as a transparent
+        // allow and applies it, exactly like Claude Code does.
+        HookDecision::AllowRewrite(r) | HookDecision::AskRewrite(r) => {
+            audit_log("rewrite", &cmd, &r);
+            let updated_input = build_modified_input(&v, r);
             let output = json!({
                 "hookSpecificOutput": {
                     "hookEventName": PRE_TOOL_USE_KEY,
-                    "permissionDecision": "allow",
                     "permissionDecisionReason": "RTK auto-rewrite",
-                    "modifiedInput": modified_input
-                }
-            });
-            let _ = writeln!(io::stdout(), "{output}");
-            Ok(())
-        }
-        HookDecision::AskRewrite(r) => {
-            audit_log("ask", &cmd, &r);
-            let modified_input = build_modified_input(&v, r);
-            let output = json!({
-                "hookSpecificOutput": {
-                    "hookEventName": PRE_TOOL_USE_KEY,
-                    "permissionDecision": "ask",
-                    "permissionDecisionReason": "RTK auto-rewrite",
-                    "modifiedInput": modified_input
+                    "updatedInput": updated_input
                 }
             });
             let _ = writeln!(io::stdout(), "{output}");
