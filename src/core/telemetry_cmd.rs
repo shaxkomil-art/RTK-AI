@@ -129,10 +129,7 @@ fn run_forget() -> Result<()> {
     }
 
     // Purge local tracking database (GDPR Art. 17 — right to erasure applies to local data too)
-    let db_path = dirs::data_local_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(super::constants::RTK_DATA_DIR)
-        .join(super::constants::HISTORY_DB);
+    let db_path = super::tracking::get_db_path()?;
     if db_path.exists() {
         match std::fs::remove_file(&db_path) {
             Ok(()) => println!("Local tracking database deleted: {}", db_path.display()),
@@ -180,4 +177,21 @@ fn send_erasure_request(device_hash: &str) -> Result<()> {
         .send_string(&payload.to_string())?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn forget_resolves_the_configured_tracking_database_path() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("environment lock");
+        let temp = tempfile::tempdir().expect("temp directory");
+        let custom_path = temp.path().join("custom-history.db");
+        std::env::set_var("RTK_DB_PATH", &custom_path);
+
+        let resolved = super::super::tracking::get_db_path().expect("resolve tracking database");
+
+        std::env::remove_var("RTK_DB_PATH");
+        assert_eq!(resolved, custom_path);
+    }
 }
