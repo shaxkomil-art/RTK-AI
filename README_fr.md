@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Proxy CLI haute performance qui reduit la consommation de tokens LLM de 60-90%</strong>
+  <strong>Proxy CLI haute performance qui réduit la consommation de tokens LLM de 60-90%</strong>
 </p>
 
 <p align="center">
@@ -17,14 +17,14 @@
 <p align="center">
   <a href="https://www.rtk-ai.app">Site web</a> &bull;
   <a href="#installation">Installer</a> &bull;
-  <a href="docs/TROUBLESHOOTING.md">Depannage</a> &bull;
+  <a href="docs/TROUBLESHOOTING.md">Dépannage</a> &bull;
   <a href="docs/contributing/ARCHITECTURE.md">Architecture</a> &bull;
   <a href="https://discord.gg/RySmvNF5kF">Discord</a>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> &bull;
-  <a href="README_fr.md">Francais</a> &bull;
+  <a href="README_fr.md">Français</a> &bull;
   <a href="README_zh.md">中文</a> &bull;
   <a href="README_ja.md">日本語</a> &bull;
   <a href="README_ko.md">한국어</a> &bull;
@@ -33,11 +33,11 @@
 
 ---
 
-rtk filtre et compresse les sorties de commandes avant qu'elles n'atteignent le contexte de votre LLM. Binaire Rust unique, zero dependance, <10ms d'overhead.
+rtk filtre et compresse les sorties de commandes avant qu'elles n'atteignent le contexte de votre LLM. Binaire Rust unique, zéro dépendance, <10ms d'overhead.
 
-## Economies de tokens (session Claude Code de 30 min)
+## Économies de tokens (session Claude Code de 30 min)
 
-| Operation | Frequence | Standard | rtk | Economies |
+| Opération | Fréquence | Standard | rtk | Économies |
 |-----------|-----------|----------|-----|-----------|
 | `ls` / `tree` | 10x | 2 000 | 400 | -80% |
 | `cat` / `read` | 20x | 40 000 | 12 000 | -70% |
@@ -49,7 +49,7 @@ rtk filtre et compresse les sorties de commandes avant qu'elles n'atteignent le 
 | `cargo test` / `npm test` | 5x | 25 000 | 2 500 | -90% |
 | **Total** | | **~118 000** | **~23 900** | **-80%** |
 
-> Estimations basees sur des projets TypeScript/Rust de taille moyenne.
+> Estimations basées sur des projets TypeScript/Rust de taille moyenne.
 
 ## Installation
 
@@ -71,29 +71,29 @@ curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/instal
 cargo install --git https://github.com/rtk-ai/rtk
 ```
 
-### Verification
+### Vérification
 
 ```bash
 rtk --version   # Doit afficher "rtk 0.27.x"
-rtk gain        # Doit afficher les statistiques d'economies
+rtk gain        # Doit afficher les statistiques d’économies
 ```
 
-> **Attention** : Un autre projet "rtk" (Rust Type Kit) existe sur crates.io. Si `rtk gain` echoue, vous avez le mauvais package.
+> **Attention** : Un autre projet "rtk" (Rust Type Kit) existe sur crates.io. Si `rtk gain` échoue, vous avez le mauvais package.
 
-## Demarrage rapide
+## Démarrage rapide
 
 ```bash
 # 1. Installer le hook pour Claude Code (recommande)
 rtk init --global
 # Suivre les instructions pour enregistrer dans ~/.claude/settings.json
 
-# 2. Redemarrer Claude Code, puis tester
-git status  # Automatiquement reecrit en rtk git status
+# 2. Redémarrer Claude Code, puis tester
+git status  # Automatiquement réécrit en rtk git status
 ```
 
-Le hook reecrit de maniere transparente les commandes (ex: `git status` -> `rtk git status`) avant execution.
+Le hook réécrit de manière transparente les commandes (ex : `git status` -> `rtk git status`) avant exécution.
 
-## Comment ca marche
+## Comment ça marche
 
 ```
   Sans rtk :                                       Avec rtk :
@@ -104,22 +104,22 @@ Le hook reecrit de maniere transparente les commandes (ex: `git status` -> `rtk 
     +-----------------------------------+             +------- (filtre) -----+----------+
 ```
 
-Quatre strategies appliquees par type de commande :
+Quatre stratégies appliquées par type de commande :
 
 1. **Filtrage intelligent** - Supprime le bruit (commentaires, espaces, boilerplate)
-2. **Regroupement** - Agregat d'elements similaires (fichiers par dossier, erreurs par type)
+2. **Regroupement** - Agrégat d'éléments similaires (fichiers par dossier, erreurs par type)
 3. **Troncature** - Conserve le contexte pertinent, coupe la redondance
-4. **Deduplication** - Fusionne les lignes de log repetees avec compteurs
+4. **Déduplication** - Fusionne les lignes de log répétées avec compteurs
 
 ## Commandes
 
 ### Fichiers
 ```bash
-rtk ls .                        # Arbre de repertoires optimise
+rtk ls .                        # Arbre de répertoires optimise
 rtk read file.rs                # Lecture intelligente
 rtk read file.rs -l aggressive  # Signatures uniquement
-rtk find "*.rs" .               # Resultats compacts
-rtk grep "pattern" .            # Resultats groupes par fichier
+rtk find "*.rs" .               # Résultats compacts
+rtk grep "pattern" .            # Résultats groupes par fichier
 rtk diff file1 file2            # Diff condense
 ```
 
@@ -140,13 +140,13 @@ rtk vitest                      # Vitest compact
 rtk pytest                      # Tests Python (-90%)
 rtk go test                     # Tests Go (-90%)
 rtk cargo test                  # Tests Cargo (-90%)
-rtk test <cmd>                  # Echecs uniquement (-90%)
+rtk test <cmd>                  # Échecs uniquement (-90%)
 ```
 
 ### Build & Lint
 ```bash
-rtk lint                        # ESLint groupe par regle
-rtk tsc                         # Erreurs TypeScript groupees
+rtk lint                        # ESLint groupe par règle
+rtk tsc                         # Erreurs TypeScript groupées
 rtk cargo build                 # Build Cargo (-80%)
 rtk cargo clippy                # Clippy (-80%)
 rtk ruff check                  # Linting Python (-80%)
@@ -155,15 +155,15 @@ rtk ruff check                  # Linting Python (-80%)
 ### Conteneurs
 ```bash
 rtk docker ps                   # Liste compacte
-rtk docker logs <container>     # Logs dedupliques
+rtk docker logs <container>     # Logs dédupliqués
 rtk kubectl pods                # Pods compacts
 ```
 
 ### Analytics
 ```bash
-rtk gain                        # Statistiques d'economies
+rtk gain                        # Statistiques d'économies
 rtk gain --graph                # Graphique ASCII (30 jours)
-rtk discover                    # Trouver les economies manquees
+rtk discover                    # Trouver les économies manquées
 ```
 
 ## Configuration
@@ -183,19 +183,19 @@ mode = "failures"
 
 ## Documentation
 
-- **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** - Resoudre les problemes courants
-- **[INSTALL.md](INSTALL.md)** - Guide d'installation detaille
+- **[TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)** - Résoudre les problèmes courants
+- **[INSTALL.md](INSTALL.md)** - Guide d'installation détaillé
 - **[ARCHITECTURE.md](docs/contributing/ARCHITECTURE.md)** - Architecture technique
 
 ## Contribuer
 
 Les contributions sont les bienvenues ! Ouvrez une issue ou une PR sur [GitHub](https://github.com/rtk-ai/rtk).
 
-Rejoignez la communaute sur [Discord](https://discord.gg/RySmvNF5kF).
+Rejoignez la communauté sur [Discord](https://discord.gg/RySmvNF5kF).
 
 ## Licence
 
-Licence Apache 2.0 - voir [LICENSE](LICENSE) pour les details.
+Licence Apache 2.0 - voir [LICENSE](LICENSE) pour les détails.
 
 ## Avertissement
 
