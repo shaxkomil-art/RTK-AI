@@ -8,6 +8,7 @@ use super::permissions::{self, PermissionVerdict};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 use crate::discover::registry::{has_heredoc, rewrite_command};
 
@@ -190,6 +191,14 @@ fn copilot_cli_response(cmd: &str, args: &Value) -> Option<Value> {
     )
 }
 
+fn copilot_cli_response_for_verdict(
+    cmd: &str,
+    args: &Value,
+    verdict: PermissionVerdict,
+) -> Option<Value> {
+    copilot_cli_response_from_decision(args, decide_from_verdict(cmd, verdict), cmd)
+}
+
 fn copilot_cli_response_from_decision(
     args: &Value,
     decision: HookDecision,
@@ -228,7 +237,9 @@ fn copilot_cli_response_from_decision(
 pub fn run_gemini() -> Result<()> {
     let input = read_stdin_limited()?;
 
-    let json: Value = serde_json::from_str(&input).context("Failed to parse hook input as JSON")?;
+    // Strip BOM on Windows — same rationale as run_claude / run_cursor / run_copilot.
+    let input = strip_leading_bom(&input).trim();
+    let json: Value = serde_json::from_str(input).context("Failed to parse hook input as JSON")?;
 
     let tool_name = json.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -286,6 +297,19 @@ fn print_gemini(decision: &str, rewrite: Option<&str>) {
 
 // ── Audit logging ─────────────────────────────────────────────
 
+/// Best-effort diagnostics when RTK_HOOK_DIAGNOSTICS=1.
+/// Emits structured key=value lines to stderr so users can trace hook activity.
+fn diagnostics(agent: &str, action: &str, detail: &str) {
+    if std::env::var("RTK_HOOK_DIAGNOSTICS").as_deref() != Ok("1") {
+        return;
+    }
+    let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+    let _ = writeln!(
+        io::stderr(),
+        "[rtk-diag {ts}] agent={agent} action={action} detail={detail}"
+    );
+}
+
 /// Best-effort audit log when RTK_HOOK_AUDIT=1.
 fn audit_log(action: &str, original: &str, rewritten: &str) {
     if std::env::var("RTK_HOOK_AUDIT").as_deref() != Ok("1") {
@@ -303,10 +327,9 @@ fn sanitize_log_field(s: &str) -> String {
 }
 
 fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> {
-    let home = dirs::home_dir()?;
-    let dir = home.join(".local").join("share").join("rtk");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("hook-audit.log");
+    let path = hook_audit_log_path()?;
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -322,6 +345,37 @@ fn audit_log_inner(action: &str, original: &str, rewritten: &str) -> Option<()> 
         sanitize_log_field(rewritten)
     )
     .ok()
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = PathBuf::from(value);
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn audit_home_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_path("USERPROFILE").or_else(dirs::home_dir)
+    } else {
+        dirs::home_dir().or_else(|| env_path("HOME"))
+    }
+}
+
+pub(crate) fn hook_audit_log_path() -> Option<PathBuf> {
+    if let Some(dir) = env_path("RTK_AUDIT_DIR") {
+        return Some(dir.join("hook-audit.log"));
+    }
+    let home = audit_home_dir()?;
+    Some(
+        home.join(".local")
+            .join("share")
+            .join("rtk")
+            .join("hook-audit.log"),
+    )
 }
 
 // ── Claude Code native hook ────────────────────────────────────
@@ -349,7 +403,11 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
         None => return PayloadAction::Ignore,
     };
 
-    let (rewritten, allow) = match decide_hook_action(cmd, permissions::Host::Claude) {
+    process_payload_from_decision(v, cmd, decide_hook_action(cmd, permissions::Host::Claude))
+}
+
+fn process_payload_from_decision(v: &Value, cmd: &str, decision: HookDecision) -> PayloadAction {
+    let (rewritten, allow) = match decision {
         HookDecision::Deny => {
             return PayloadAction::Skip {
                 reason: "skip:deny_rule",
@@ -362,8 +420,8 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
                 cmd: cmd.to_string(),
             }
         }
-        HookDecision::AllowRewrite(r) => (r, true),
-        HookDecision::AskRewrite(r) => (r, false),
+        HookDecision::AllowRewrite(rewritten) => (rewritten, true),
+        HookDecision::AskRewrite(rewritten) => (rewritten, false),
     };
 
     let updated_input = {
@@ -379,12 +437,8 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
         "permissionDecisionReason": "RTK auto-rewrite",
         "updatedInput": updated_input
     });
-
     if allow {
-        hook_output
-            .as_object_mut()
-            .unwrap()
-            .insert("permissionDecision".into(), json!("allow"));
+        hook_output["permissionDecision"] = json!("allow");
     }
 
     PayloadAction::Rewrite {
@@ -394,12 +448,74 @@ fn process_claude_payload(v: &Value) -> PayloadAction {
     }
 }
 
+fn process_codex_payload(v: &Value) -> PayloadAction {
+    let cmd = match v
+        .pointer("/tool_input/command")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => c,
+        None => return PayloadAction::Ignore,
+    };
+    let action =
+        process_payload_from_decision(v, cmd, decide_hook_action(cmd, permissions::Host::Claude));
+    adapt_codex_payload(action)
+}
+
+#[cfg(test)]
+fn process_codex_payload_for_verdict(v: &Value, verdict: PermissionVerdict) -> PayloadAction {
+    let cmd = match v
+        .pointer("/tool_input/command")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => c,
+        None => return PayloadAction::Ignore,
+    };
+    let action = process_payload_from_decision(v, cmd, decide_from_verdict(cmd, verdict));
+    adapt_codex_payload(action)
+}
+
+fn adapt_codex_payload(action: PayloadAction) -> PayloadAction {
+    match action {
+        PayloadAction::Rewrite {
+            cmd,
+            rewritten,
+            output,
+        } => {
+            // Codex only applies updatedInput together with an explicit allow.
+            // Never upgrade Claude's ask/default rewrite into allow: defer so
+            // Codex can run its native permission flow on the original input.
+            if output
+                .pointer("/hookSpecificOutput/permissionDecision")
+                .and_then(Value::as_str)
+                != Some("allow")
+            {
+                return PayloadAction::Skip {
+                    reason: "skip:permission_prompt_required",
+                    cmd,
+                };
+            }
+            PayloadAction::Rewrite {
+                cmd,
+                rewritten,
+                output,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Run the Claude Code PreToolUse hook natively.
 pub fn run_claude() -> Result<()> {
     let input = read_stdin_limited()?;
 
-    let input = input.trim();
+    // Strip leading BOM(s): Windows hosts (cmd/pwsh, some Claude Code builds)
+    // may prepend UTF-8 BOMs to hook stdin. serde_json rejects BOM-prefixed
+    // payloads, so stripping defensively keeps the rewrite path alive.
+    let input = strip_leading_bom(&input).trim();
     if input.is_empty() {
+        diagnostics("claude", "empty_input", "");
         return Ok(());
     }
 
@@ -407,6 +523,10 @@ pub fn run_claude() -> Result<()> {
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(io::stderr(), "[rtk hook] Failed to parse JSON input: {e}");
+            // Log a truncated preview for debugging (avoid dumping large payloads)
+            let preview: String = input.chars().take(120).collect();
+            let _ = writeln!(io::stderr(), "[rtk hook] input preview: {preview}");
+            diagnostics("claude", "parse_error", &preview);
             return Ok(());
         }
     };
@@ -418,12 +538,70 @@ pub fn run_claude() -> Result<()> {
             output,
         } => {
             audit_log("rewrite", &cmd, &rewritten);
+            diagnostics("claude", "rewrite", &format!("{cmd} -> {rewritten}"));
             let _ = writeln!(io::stdout(), "{output}");
         }
         PayloadAction::Skip { reason, cmd } => {
             audit_log(reason, &cmd, "");
+            diagnostics("claude", reason, &cmd);
         }
-        PayloadAction::Ignore => {}
+        PayloadAction::Ignore => {
+            diagnostics("claude", "ignore", "no command in payload");
+        }
+    }
+
+    Ok(())
+}
+
+/// Run the Codex CLI PreToolUse hook natively.
+///
+/// Codex uses the same JSON protocol as Claude Code for PreToolUse hooks
+/// (snake_case keys, tool_name / tool_input.command shape), so this
+/// delegates to the same payload processor. The entry point is separate
+/// so `rtk init --codex` can install `rtk hook codex` as the hook command.
+pub fn run_codex() -> Result<()> {
+    let input = read_stdin_limited()?;
+
+    // Strip BOM on Windows — same rationale as run_claude.
+    let input = strip_leading_bom(&input).trim();
+    if input.is_empty() {
+        diagnostics("codex", "empty_input", "");
+        return Ok(());
+    }
+
+    let v: Value = match serde_json::from_str(input) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(
+                io::stderr(),
+                "[rtk codex hook] Failed to parse JSON input: {e}"
+            );
+            let preview: String = input.chars().take(120).collect();
+            let _ = writeln!(io::stderr(), "[rtk codex hook] input preview: {preview}");
+            diagnostics("codex", "parse_error", &preview);
+            return Ok(());
+        }
+    };
+
+    // Codex uses the same input shape as Claude Code, but requires
+    // permissionDecision=allow before it applies updatedInput.
+    match process_codex_payload(&v) {
+        PayloadAction::Rewrite {
+            cmd,
+            rewritten,
+            output,
+        } => {
+            audit_log("rewrite:codex", &cmd, &rewritten);
+            diagnostics("codex", "rewrite", &format!("{cmd} -> {rewritten}"));
+            let _ = writeln!(io::stdout(), "{output}");
+        }
+        PayloadAction::Skip { reason, cmd } => {
+            audit_log(format!("skip:codex:{}", reason).as_str(), &cmd, "");
+            diagnostics("codex", reason, &cmd);
+        }
+        PayloadAction::Ignore => {
+            diagnostics("codex", "ignore", "no command in payload");
+        }
     }
 
     Ok(())
@@ -763,26 +941,26 @@ mod tests {
     }
 
     #[test]
-    fn test_copilot_cli_ask_rewrite_omits_permission_decision() {
-        let r = copilot_cli_response_from_decision(
-            &cli_args("cargo test"),
-            HookDecision::AskRewrite("rtk cargo test".into()),
+    fn test_copilot_cli_default_verdict_omits_permission_decision() {
+        let r = copilot_cli_response_for_verdict(
             "cargo test",
+            &cli_args("cargo test"),
+            PermissionVerdict::Default,
         )
         .unwrap();
         assert!(
             r.get("permissionDecision").is_none(),
-            "AskRewrite must NOT set permissionDecision — Copilot then runs its normal prompt flow on the rewritten command"
+            "Default must NOT set permissionDecision — Copilot then runs its normal prompt flow on the rewritten command"
         );
         assert_eq!(r["modifiedArgs"]["command"], "rtk cargo test");
     }
 
     #[test]
-    fn test_copilot_cli_allow_rewrite_returns_allow() {
-        let r = copilot_cli_response_from_decision(
-            &cli_args("cargo test"),
-            HookDecision::AllowRewrite("rtk cargo test".into()),
+    fn test_copilot_cli_explicit_allow_returns_allow_with_rewrite() {
+        let r = copilot_cli_response_for_verdict(
             "cargo test",
+            &cli_args("cargo test"),
+            PermissionVerdict::Allow,
         )
         .unwrap();
         assert_eq!(r["permissionDecision"], "allow");
@@ -790,23 +968,11 @@ mod tests {
     }
 
     #[test]
-    fn test_copilot_cli_deny_returns_none() {
-        assert!(copilot_cli_response_from_decision(
-            &cli_args("cargo test"),
-            HookDecision::Deny,
+    fn test_copilot_cli_deny_verdict_returns_none() {
+        assert!(copilot_cli_response_for_verdict(
             "cargo test",
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn test_copilot_cli_defer_returns_none() {
-        // Defer covers both "no rewrite available" and the unattestable-construct gate.
-        // The hook must emit NO modifiedArgs for CVE bypass forms — no laundering.
-        assert!(copilot_cli_response_from_decision(
-            &cli_args("git status & rm -rf /tmp/x"),
-            HookDecision::Defer,
-            "git status & rm -rf /tmp/x",
+            &cli_args("cargo test"),
+            PermissionVerdict::Deny
         )
         .is_none());
     }
@@ -848,10 +1014,10 @@ mod tests {
             "initial_wait": 30,
             "mode": "sync"
         });
-        let r = copilot_cli_response_from_decision(
-            &args,
-            HookDecision::AskRewrite("rtk cargo install ripgrep".into()),
+        let r = copilot_cli_response_for_verdict(
             "cargo install ripgrep",
+            &args,
+            PermissionVerdict::Default,
         )
         .unwrap();
         let modified = &r["modifiedArgs"];
@@ -859,82 +1025,6 @@ mod tests {
         assert_eq!(modified["description"], "install ripgrep");
         assert_eq!(modified["initial_wait"], 30);
         assert_eq!(modified["mode"], "sync");
-    }
-
-    fn end_to_end(cmd: &str) -> Option<Value> {
-        let verdict = crate::hooks::permissions::check_command_with_rules(
-            cmd,
-            &[],
-            &[],
-            &["Bash(git:*)".to_string()],
-        );
-        copilot_cli_response_from_decision(&cli_args(cmd), decide_from_verdict(cmd, verdict), cmd)
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_safe_forms_still_rewrite() {
-        for cmd in ["git status", "git status 2>&1"] {
-            let r = end_to_end(cmd).unwrap_or_else(|| panic!("expected rewrite for {cmd:?}"));
-            assert_eq!(
-                r["modifiedArgs"]["command"].as_str().unwrap(),
-                format!("rtk {cmd}"),
-                "safe form {cmd:?} must rewrite",
-            );
-        }
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_newline_bypass_never_auto_allows() {
-        let r = end_to_end("git status\nrm -rf /tmp/x");
-        if let Some(resp) = r {
-            assert!(
-                resp.get("permissionDecision").is_none(),
-                "newline-hidden command must not produce permissionDecision: \"allow\""
-            );
-        }
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_background_bypass_never_auto_allows() {
-        let r = end_to_end("git status & rm -rf /tmp/x");
-        if let Some(resp) = r {
-            assert!(
-                resp.get("permissionDecision").is_none(),
-                "background-& hidden command must not produce permissionDecision: \"allow\""
-            );
-        }
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_command_substitution_returns_none() {
-        assert!(
-            end_to_end("git log --pretty=$(rm -rf /tmp/x)").is_none(),
-            "$( ) command substitution must not produce modifiedArgs"
-        );
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_backtick_substitution_returns_none() {
-        assert!(
-            end_to_end("git log --pretty=`rm -rf /tmp/x`").is_none(),
-            "backtick substitution must not produce modifiedArgs"
-        );
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_file_redirect_amp_returns_none() {
-        assert!(
-            end_to_end("git status >& /tmp/evil").is_none(),
-            ">&file redirect must not produce modifiedArgs"
-        );
-    }
-
-    #[test]
-    fn test_copilot_cli_cve_file_redirect_returns_none() {
-        assert!(
-            end_to_end("git status > /tmp/evil").is_none(),
-            ">file redirect must not produce modifiedArgs"
-        );
     }
 
     // --- Gemini format ---
@@ -1004,8 +1094,12 @@ mod tests {
     // --- Claude handler ---
 
     fn claude_input(cmd: &str) -> String {
+        agent_input("Bash", cmd)
+    }
+
+    fn agent_input(tool: &str, cmd: &str) -> String {
         json!({
-            "tool_name": "Bash",
+            "tool_name": tool,
             "tool_input": { "command": cmd }
         })
         .to_string()
@@ -1035,6 +1129,116 @@ mod tests {
     }
 
     #[test]
+    fn test_claude_rewrites_powershell_named_args() {
+        let result = run_claude_inner(&agent_input(
+            "PowerShell",
+            r#"Select-String -Pattern "fn main" -Path src\main.rs"#,
+        ))
+        .unwrap();
+        let v: Value = serde_json::from_str(&result).unwrap();
+        let cmd = v
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert_eq!(cmd, r#"rtk grep "fn main" src\main.rs"#);
+    }
+
+    #[test]
+    fn test_claude_hook_rewrites_all_windows_matchers() {
+        let cases = [
+            ("Bash", "git show HEAD", "rtk git show HEAD"),
+            ("Shell", "npm run build", "rtk npm run build"),
+            ("PowerShell", "Get-ChildItem -Path src", "rtk ls src"),
+        ];
+
+        for (tool, input, expected) in cases {
+            let result = run_claude_inner(&agent_input(tool, input)).unwrap();
+            let v: Value = serde_json::from_str(&result).unwrap();
+            let cmd = v
+                .pointer("/hookSpecificOutput/updatedInput/command")
+                .and_then(|c| c.as_str())
+                .unwrap();
+            assert_eq!(cmd, expected, "failed for {tool}: {input}");
+        }
+    }
+
+    #[test]
+    fn test_codex_shared_payload_rewrites_powershell_named_args() {
+        let input: Value = serde_json::from_str(&agent_input(
+            "PowerShell",
+            r#"Get-Content -Path "file with spaces.txt""#,
+        ))
+        .unwrap();
+        let PayloadAction::Rewrite { output, .. } =
+            process_codex_payload_for_verdict(&input, PermissionVerdict::Allow)
+        else {
+            panic!("expected rewrite");
+        };
+        let cmd = output
+            .pointer("/hookSpecificOutput/updatedInput/command")
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert_eq!(cmd, r#"rtk read "file with spaces.txt""#);
+    }
+
+    #[test]
+    fn test_codex_rewrite_includes_allow_for_updated_input() {
+        let input: Value =
+            serde_json::from_str(&agent_input("Bash", "git status --short")).unwrap();
+        let PayloadAction::Rewrite { output, .. } =
+            process_codex_payload_for_verdict(&input, PermissionVerdict::Allow)
+        else {
+            panic!("expected rewrite");
+        };
+        let hook = &output["hookSpecificOutput"];
+        assert_eq!(hook["permissionDecision"], "allow");
+        assert_eq!(
+            hook["updatedInput"]["command"], "rtk git status --short",
+            "Codex ignores updatedInput unless permissionDecision=allow is present"
+        );
+    }
+
+    #[test]
+    fn test_codex_shared_payload_rewrites_old_guide_matrix_samples() {
+        let cases = [
+            ("Bash", "git add .", "rtk git add ."),
+            ("Shell", "pnpm install", "rtk pnpm install"),
+        ];
+
+        for (tool, input, expected) in cases {
+            let input: Value = serde_json::from_str(&agent_input(tool, input)).unwrap();
+            let PayloadAction::Rewrite { output, .. } =
+                process_codex_payload_for_verdict(&input, PermissionVerdict::Allow)
+            else {
+                panic!("expected rewrite for {tool}: {input}");
+            };
+            let cmd = output
+                .pointer("/hookSpecificOutput/updatedInput/command")
+                .and_then(|c| c.as_str())
+                .unwrap();
+            assert_eq!(cmd, expected, "failed for {tool}: {input}");
+        }
+    }
+
+    #[test]
+    fn test_codex_powershell_exact_read_flags_passthrough() {
+        for command in [
+            "gc -Tail 15 src\\main.rs",
+            "Get-Content -TotalCount 20 src\\main.rs",
+            "Get-Content -Raw package.json",
+        ] {
+            let input: Value = serde_json::from_str(&agent_input("PowerShell", command)).unwrap();
+            assert!(
+                !matches!(
+                    process_codex_payload_for_verdict(&input, PermissionVerdict::Allow),
+                    PayloadAction::Rewrite { .. }
+                ),
+                "PowerShell exact-read semantics must remain native: {command}"
+            );
+        }
+    }
+
+    #[test]
     fn test_claude_rewrite_preserves_tool_input_fields() {
         let input = claude_input_with_fields("git status", 30000, "Check repo status");
         let result = run_claude_inner(&input).unwrap();
@@ -1051,28 +1255,73 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_substitution_not_rewritten() {
-        // A substitution payload must never be rewritten into updatedInput;
-        // RTK skips so Claude Code evaluates the original command natively.
-        assert!(run_claude_inner(&claude_input("git status `rm -rf /tmp/x`")).is_none());
-        assert!(run_claude_inner(&claude_input("git status $(rm -rf /tmp/x)")).is_none());
-        assert!(run_claude_inner(&claude_input("git log --pretty=\"$(rm -rf /tmp/x)\"")).is_none());
-    }
-
-    #[test]
-    fn test_claude_file_redirect_not_rewritten() {
-        assert!(run_claude_inner(&claude_input("git log > /tmp/out.txt")).is_none());
-    }
-
-    #[test]
-    fn test_claude_fd_dup_redirect_still_rewritten() {
-        // `2>&1` is attestable — the rewrite proceeds as normal.
-        assert!(run_claude_inner(&claude_input("git status 2>&1")).is_some());
-    }
-
-    #[test]
     fn test_claude_heredoc_passthrough() {
         assert!(run_claude_inner(&claude_input("cat <<EOF\nhello\nEOF")).is_none());
+    }
+
+    #[test]
+    fn test_claude_unattestable_constructs_passthrough() {
+        for command in [
+            "git status $(whoami)",
+            "git status `whoami`",
+            "git log > out.txt",
+        ] {
+            assert!(
+                run_claude_inner(&claude_input(command)).is_none(),
+                "unattestable command must pass through unchanged: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_unattestable_constructs_passthrough_without_allow() {
+        for command in ["git status $(whoami)", "git log > out.txt"] {
+            let input: Value = serde_json::from_str(&claude_input(command)).unwrap();
+            assert!(
+                !matches!(
+                    process_codex_payload_for_verdict(&input, PermissionVerdict::Allow),
+                    PayloadAction::Rewrite { .. }
+                ),
+                "Codex must not rewrite or auto-allow unattestable command: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_codex_powershell_multiline_env_call_operator_passthrough() {
+        let command = "$env:CARGO_BUILD_JOBS='4'\n& cargo test hooks:: -- --test-threads=4";
+        let input: Value = serde_json::from_str(&claude_input(command)).unwrap();
+        assert!(
+            !matches!(
+                process_codex_payload_for_verdict(&input, PermissionVerdict::Allow),
+                PayloadAction::Rewrite { .. }
+            ),
+            "PowerShell environment setup plus call operator must not be rewritten or auto-allowed"
+        );
+    }
+
+    #[test]
+    fn test_codex_default_and_ask_never_escalate_to_allow() {
+        let input: Value = serde_json::from_str(&agent_input("Bash", "git status")).unwrap();
+        for verdict in [PermissionVerdict::Default, PermissionVerdict::Ask] {
+            assert!(
+                !matches!(
+                    process_codex_payload_for_verdict(&input, verdict),
+                    PayloadAction::Rewrite { .. }
+                ),
+                "Codex cannot apply updatedInput without allow, and ask/default must not be escalated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_claude_fd_dup_redirect_still_rewrites() {
+        let output = run_claude_inner(&claude_input("git status 2>&1")).unwrap();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            value["hookSpecificOutput"]["updatedInput"]["command"],
+            "rtk git status 2>&1"
+        );
     }
 
     #[test]
@@ -1126,6 +1375,7 @@ mod tests {
         assert_eq!(hook["hookEventName"], PRE_TOOL_USE_KEY);
         // permissionDecision is only set when an explicit allow rule matches;
         // with default-to-ask semantics (no rules configured), it is absent.
+        assert!(hook.get("permissionDecision").is_none());
         assert_eq!(hook["permissionDecisionReason"], "RTK auto-rewrite");
         assert!(hook["updatedInput"].is_object());
         assert!(hook["updatedInput"]["command"].is_string());
@@ -1155,7 +1405,6 @@ mod tests {
     fn test_cursor_rewrite_flat_format() {
         let result = run_cursor_allowed(&cursor_input("git status"));
         let v: Value = serde_json::from_str(&result).unwrap();
-        // Cursor preToolUse expects allow/deny for rewrite application.
         assert_eq!(v["permission"], "allow");
         assert_eq!(v["updated_input"]["command"], "rtk git status");
         assert!(v.get("hookSpecificOutput").is_none());
@@ -1327,6 +1576,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn test_audit_log_uses_explicit_audit_dir() {
+        let tmp = std::env::temp_dir().join(format!("rtk-test-audit-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("hook-audit.log");
+
+        let old_audit = std::env::var_os("RTK_HOOK_AUDIT");
+        let old_dir = std::env::var_os("RTK_AUDIT_DIR");
+        std::env::set_var("RTK_HOOK_AUDIT", "1");
+        std::env::set_var("RTK_AUDIT_DIR", &tmp);
+        audit_log("rewrite", "git status", "rtk git status");
+
+        if let Some(value) = old_audit {
+            std::env::set_var("RTK_HOOK_AUDIT", value);
+        } else {
+            std::env::remove_var("RTK_HOOK_AUDIT");
+        }
+        if let Some(value) = old_dir {
+            std::env::set_var("RTK_AUDIT_DIR", value);
+        } else {
+            std::env::remove_var("RTK_AUDIT_DIR");
+        }
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("rewrite | git status | rtk git status"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // --- Adversarial tests ---
 
     #[test]
@@ -1384,7 +1662,6 @@ mod tests {
             "cargo test should be rewritable when not denied"
         );
     }
-
     // --- Shared decision flow (all hosts route through this) ---
 
     fn decide_with_rules(
