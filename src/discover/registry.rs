@@ -5,7 +5,7 @@ use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 use std::path::Path;
 
-use super::lexer::{split_on_operators, tokenize, TokenKind};
+use super::lexer::{split_on_operators, tokenize, ParsedToken, TokenKind};
 use super::rules::{IGNORED_EXACT, IGNORED_PREFIXES, RULES};
 
 const PHP_TOOL_NAMES: [&str; 6] = ["phpunit", "phpstan", "ecs", "pest", "paratest", "pint"];
@@ -595,6 +595,111 @@ pub fn rewrite_command(
     rewrite_compound(trimmed, &compiled, &normalized_prefixes)
 }
 
+/// Strips the same wrapper layers as `rewrite_segment_inner` so eligibility
+/// checks cannot be bypassed by `command grep`, `sudo grep`, or
+/// `/usr/bin/grep` (#2962).
+fn resolve_stage_command<'a>(seg: &'a str, transparent_prefixes: &[String]) -> &'a str {
+    let mut current = seg.trim();
+    for _ in 0..MAX_PREFIX_DEPTH {
+        let mut next = current;
+        if let Some(m) = ENV_PREFIX.find(next) {
+            next = next[m.end()..].trim_start();
+        }
+        if let Some(rest) = strip_one_wrapper(next, transparent_prefixes) {
+            next = rest.trim_start();
+        }
+        let first = next.split(char::is_whitespace).next().unwrap_or("");
+        if let Some(pos) = first.rfind('/') {
+            if pos + 1 < first.len() {
+                next = &next[pos + 1..];
+            }
+        }
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+/// Shared by `rewrite_segment_inner` and `resolve_stage_command` so the
+/// rewriter and the eligibility checks cannot drift on what a wrapper is.
+fn strip_one_wrapper<'a>(cmd: &'a str, transparent_prefixes: &[String]) -> Option<&'a str> {
+    for &prefix in BUILTIN_TRANSPARENT_PREFIXES {
+        if let Some(rest) = strip_word_prefix(cmd, prefix) {
+            return Some(rest);
+        }
+    }
+    for prefix in transparent_prefixes {
+        if let Some(rest) = strip_word_prefix(cmd, prefix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// Display-only stages bound stdin for the agent without parsing content.
+/// `tail -f` waits on stdin forever, so follow flags disqualify it.
+fn is_display_only_stage(seg: &str, transparent_prefixes: &[String]) -> bool {
+    let resolved = resolve_stage_command(seg, transparent_prefixes);
+    let mut words = resolved.split_whitespace();
+    let cmd = words.next().unwrap_or("");
+    match cmd {
+        "head" | "cat" => true,
+        "tail" => !words.any(|arg| {
+            arg == "-F"
+                || arg.starts_with("--follow")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(['f', 'F']))
+        }),
+        _ => false,
+    }
+}
+
+/// Entries must read stdin, stream instead of buffering to EOF, and preserve
+/// the engine's exit codes — verify all three before adding one.
+const STDIN_SAFE_FINAL: &[&str] = &["grep", "rg"];
+
+fn is_stdin_safe_final_stage(seg: &str, transparent_prefixes: &[String]) -> bool {
+    let resolved = resolve_stage_command(seg, transparent_prefixes);
+    let cmd = resolved.split_whitespace().next().unwrap_or("");
+    STDIN_SAFE_FINAL.contains(&cmd)
+}
+
+/// One span per pipe token; the producer before the first pipe is excluded.
+fn pipe_group_stage_spans(
+    tokens: &[ParsedToken],
+    pipe_offset: usize,
+    group_end: usize,
+) -> Vec<(usize, usize)> {
+    let pipes: Vec<&ParsedToken> = tokens
+        .iter()
+        .filter(|t| t.kind == TokenKind::Pipe && t.offset >= pipe_offset && t.offset < group_end)
+        .collect();
+    pipes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let start = p.offset + p.value.len();
+            let end = pipes.get(i + 1).map(|n| n.offset).unwrap_or(group_end);
+            (start, end)
+        })
+        .collect()
+}
+
+/// A content-consuming stage (`wc`, `xargs`, …) parses the producer's stdout,
+/// so rtk-shaped output would corrupt it (#2962, #1560, #439).
+fn pipe_tail_display_only(
+    cmd: &str,
+    spans: &[(usize, usize)],
+    transparent_prefixes: &[String],
+) -> bool {
+    !spans.is_empty()
+        && spans.iter().all(|&(start, end)| {
+            let stage = cmd[start..end].trim();
+            !stage.is_empty() && is_display_only_stage(stage, transparent_prefixes)
+        })
+}
+
 /// Rewrite a compound command (with `&&`, `||`, `;`, `|`) by rewriting each segment.
 fn rewrite_compound(
     cmd: &str,
@@ -637,36 +742,62 @@ fn rewrite_compound(
             }
             TokenKind::Pipe => {
                 let seg = cmd[seg_start..tok.offset].trim();
-                let is_pipe_incompatible = seg.starts_with("find ")
-                    || seg == "find"
-                    || seg.starts_with("fd ")
-                    || seg == "fd";
-                let rewritten = if is_pipe_incompatible {
-                    seg.to_string()
-                } else {
-                    rewrite_segment(seg, excluded, transparent_prefixes)
-                        .unwrap_or_else(|| seg.to_string())
-                };
-                if rewritten != seg {
-                    any_changed = true;
-                }
-                result.push_str(&rewritten);
-
                 let pipe_group_end = tokens.iter().find(|t| {
                     t.offset > tok.offset
                         && (t.kind == TokenKind::Operator
                             || (t.kind == TokenKind::Shellism && t.value == "&"))
                 });
 
+                let group_end_off = pipe_group_end.map(|t| t.offset).unwrap_or(cmd.len());
+                let spans = pipe_group_stage_spans(&tokens, tok.offset, group_end_off);
+                let all_display = pipe_tail_display_only(cmd, &spans, transparent_prefixes);
+                let rewritten = if all_display {
+                    rewrite_segment(seg, excluded, transparent_prefixes)
+                        .unwrap_or_else(|| seg.to_string())
+                } else {
+                    seg.to_string()
+                };
+                if rewritten != seg {
+                    any_changed = true;
+                }
+                result.push_str(&rewritten);
+
+                // The final stage's stdout goes to the agent, not a program —
+                // the one pipe position where filtering is safe.
+                let mut tail: Option<String> = None;
+                if !all_display {
+                    if let Some(&(fs, fe)) = spans.last() {
+                        let final_seg = cmd[fs..fe].trim();
+                        if !final_seg.is_empty()
+                            && is_stdin_safe_final_stage(final_seg, transparent_prefixes)
+                        {
+                            if let Some(rf) =
+                                rewrite_segment(final_seg, excluded, transparent_prefixes)
+                            {
+                                if rf != final_seg {
+                                    tail = Some(format!("{} {}", cmd[tok.offset..fs].trim(), rf));
+                                    any_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 match pipe_group_end {
                     Some(next_op) => {
                         result.push(' ');
-                        result.push_str(cmd[tok.offset..next_op.offset].trim());
+                        match tail {
+                            Some(t) => result.push_str(&t),
+                            None => result.push_str(cmd[tok.offset..next_op.offset].trim()),
+                        }
                         seg_start = next_op.offset;
                     }
                     None => {
                         result.push(' ');
-                        result.push_str(cmd[tok.offset..].trim_start());
+                        match tail {
+                            Some(t) => result.push_str(&t),
+                            None => result.push_str(cmd[tok.offset..].trim_start()),
+                        }
                         return if any_changed { Some(result) } else { None };
                     }
                 }
@@ -833,26 +964,13 @@ fn rewrite_segment_inner(
         return Some(format!("{}{}", env_prefix, rewritten));
     }
 
-    for &prefix in BUILTIN_TRANSPARENT_PREFIXES {
-        if let Some(rest) = strip_word_prefix(trimmed, prefix) {
-            if rest.is_empty() {
-                return None;
-            }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
+    if let Some(rest) = strip_one_wrapper(trimmed, transparent_prefixes) {
+        if rest.is_empty() {
+            return None;
         }
-    }
-
-    // User-configured wrapper prefixes (e.g. `docker exec mycontainer`). Same
-    // strip-recurse-reprepend contract as the builtin list above.
-    for prefix in transparent_prefixes {
-        if let Some(rest) = strip_word_prefix(trimmed, prefix) {
-            if rest.is_empty() {
-                return None;
-            }
-            return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
-                .map(|rewritten| format!("{} {}", prefix, rewritten));
-        }
+        let prefix = trimmed[..trimmed.len() - rest.len()].trim_end();
+        return rewrite_segment_inner(rest, excluded, transparent_prefixes, depth + 1)
+            .map(|rewritten| format!("{} {}", prefix, rewritten));
     }
 
     // Strip trailing stderr/stdout redirects before matching (#530)
@@ -1693,10 +1811,13 @@ mod tests {
 
     #[test]
     fn test_rewrite_pipe_first_only() {
-        // After a pipe, the filter command stays raw
         assert_eq!(
             rewrite_command_no_prefixes("git log -10 | grep feat", &[]),
-            Some("rtk git log -10 | grep feat".into())
+            Some("git log -10 | rtk grep feat".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log -10 | head -5", &[]),
+            Some("rtk git log -10 | head -5".into())
         );
     }
 
@@ -3578,10 +3699,9 @@ mod tests {
 
     #[test]
     fn test_rewrite_compound_pipe_raw_filter() {
-        // Pipe: rewrite first segment only, pass through rest unchanged
         assert_eq!(
             rewrite_command_no_prefixes("cargo test | grep FAILED", &[]),
-            Some("rtk cargo test | grep FAILED".into())
+            Some("cargo test | rtk grep FAILED".into())
         );
     }
 
@@ -3589,7 +3709,7 @@ mod tests {
     fn test_rewrite_compound_pipe_git_grep() {
         assert_eq!(
             rewrite_command_no_prefixes("git log -10 | grep feat", &[]),
-            Some("rtk git log -10 | grep feat".into())
+            Some("git log -10 | rtk grep feat".into())
         );
     }
 
@@ -4317,6 +4437,187 @@ mod tests {
         );
     }
 
+    // --- Pipe-feeding stages stay raw unless tail is display-only (#2962, #1560, #439) ---
+
+    #[test]
+    fn test_rewrite_pipe_content_consumers_stay_raw() {
+        // grep|wc counted 28 for 60 real matches (#2962).
+        for cmd in [
+            "grep -n match sixty.txt | wc -l",
+            "git status --short | wc -l",
+            "git diff --name-only | xargs wc -l",
+            "find . -name '*.rs' | xargs grep TODO",
+        ] {
+            assert_eq!(rewrite_command_no_prefixes(cmd, &[]), None, "cmd: {cmd}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_pipe_final_grep_rewritten() {
+        for (cmd, expected) in [
+            ("git branch | grep feat", "git branch | rtk grep feat"),
+            ("ls -la | grep rs", "ls -la | rtk grep rs"),
+            ("cat f.txt | grep x", "cat f.txt | rtk grep x"),
+            ("ps aux | grep python", "ps aux | rtk grep python"),
+            ("cargo test | rg FAIL", "cargo test | rtk rg FAIL"),
+            ("grep a f.txt | grep b", "grep a f.txt | rtk grep b"),
+            (
+                "git log | head -5 | grep fix",
+                "git log | head -5 | rtk grep fix",
+            ),
+            (
+                "tail -f app.log | grep ERROR",
+                "tail -f app.log | rtk grep ERROR",
+            ),
+            ("make 2>&1 |& grep error", "make 2>&1 |& rtk grep error"),
+            (
+                "git log | command grep fix",
+                "git log | command rtk grep fix",
+            ),
+            ("git log | sudo grep fix", "git log | sudo rtk grep fix"),
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(cmd, &[]),
+                Some(expected.into()),
+                "cmd: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_pipe_final_grep_multi_group() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | grep a && ls | grep b", &[]),
+            Some("git log | rtk grep a && ls | rtk grep b".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_final_grep_respects_exclusions() {
+        let excluded = vec!["grep".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | grep fix", &excluded),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_final_bare_grep_not_rewritten() {
+        assert_eq!(rewrite_command_no_prefixes("git log | grep", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_pipe_display_only_tail_keeps_rewrite() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git log --oneline | head -20", &[]),
+            Some("rtk git log --oneline | head -20".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("ls -t | head -1", &[]),
+            Some("rtk ls -t | head -1".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | tail -50", &[]),
+            Some("rtk git log | tail -50".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | head -20 | cat", &[]),
+            Some("rtk git log | head -20 | cat".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_find_subsumed_by_general_rule() {
+        // The find/fd carve-out (#439) is subsumed by the general rule.
+        assert_eq!(
+            rewrite_command_no_prefixes("find . -name '*.rs' | xargs grep TODO", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("find . -name '*.rs' | head -20", &[]),
+            Some("rtk find . -name '*.rs' | head -20".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_mixed_tail_stays_raw() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | head -20 | wc -l", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_tail_follow_not_display_only() {
+        // tail -f waits on stdin forever; it must never gate a rewrite.
+        assert_eq!(rewrite_command_no_prefixes("git log | tail -f", &[]), None);
+        assert_eq!(rewrite_command_no_prefixes("git log | tail -F", &[]), None);
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | tail --follow", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | tail -fn 10", &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_tail_wrapper_prefix_no_bypass() {
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | command wc -l", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | command head -5", &[]),
+            Some("rtk git log | command head -5".into())
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | /usr/bin/wc -l", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("sudo git log | head -5", &[]),
+            Some("sudo rtk git log | head -5".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_transparent_prefix_tail_resolved() {
+        let prefixes = vec!["direnv exec .".to_string()];
+        assert_eq!(
+            super::rewrite_command("git log | direnv exec . wc -l", &[], &prefixes),
+            None
+        );
+    }
+
+    #[test]
+    fn test_rewrite_stderr_pipe_not_mangled() {
+        // `|&` used to be reassembled as `| &`, a bash syntax error.
+        assert_eq!(
+            rewrite_command_no_prefixes("grep x f.txt |& wc -l", &[]),
+            None
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("git status && grep x f.txt |& wc -l", &[]),
+            Some("rtk git status && grep x f.txt |& wc -l".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_pipe_trailing_empty_stage() {
+        assert_eq!(rewrite_command_no_prefixes("git log |", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_pipe_display_tail_respects_exclusions() {
+        let excluded = vec!["git".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("git log | head -5", &excluded),
+            None
+        );
+    }
+
     // --- Pipe + operator rewrite ---
 
     #[test]
@@ -4339,7 +4640,7 @@ mod tests {
     fn test_rewrite_pipe_then_or() {
         assert_eq!(
             rewrite_command_no_prefixes("cargo test | grep FAIL || git stash", &[]),
-            Some("rtk cargo test | grep FAIL || rtk git stash".into())
+            Some("cargo test | rtk grep FAIL || rtk git stash".into())
         );
     }
 
@@ -4350,7 +4651,7 @@ mod tests {
                 "RUST_BACKTRACE=1 cargo test 2>&1 | grep FAILED && git stash",
                 &[]
             ),
-            Some("RUST_BACKTRACE=1 rtk cargo test 2>&1 | grep FAILED && rtk git stash".into())
+            Some("RUST_BACKTRACE=1 cargo test 2>&1 | rtk grep FAILED && rtk git stash".into())
         );
     }
 
@@ -4358,7 +4659,7 @@ mod tests {
     fn test_rewrite_and_then_pipe() {
         assert_eq!(
             rewrite_command_no_prefixes("git status && cargo test | grep FAIL", &[]),
-            Some("rtk git status && rtk cargo test | grep FAIL".into())
+            Some("rtk git status && cargo test | rtk grep FAIL".into())
         );
     }
 

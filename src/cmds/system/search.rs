@@ -6,7 +6,7 @@
 //! used (see `Engine`); the compression is identical because both emit the same
 //! `file:line:content` shape.
 
-use crate::core::stream::{exec_capture, exec_capture_stdin, CaptureResult};
+use crate::core::stream::{exec_capture, exec_capture_stdin, status_to_exit_code, CaptureResult};
 use crate::core::tracking;
 use crate::core::utils::{resolved_command, strip_ansi};
 use crate::core::{args_utils, config};
@@ -287,6 +287,16 @@ impl Engine {
             Engine::Rg => &["-n", "--with-filename", "--null"],
         }
     }
+
+    /// Stdin is one explicit input, not a tree to skim: forcing `-I` there
+    /// flipped binary-stream exit codes (silence + 1 where grep reports the
+    /// match + 0).
+    fn stdin_parse_flags(self) -> &'static [&'static str] {
+        match self {
+            Engine::Grep => &["-n", "-H", "--null"],
+            Engine::Rg => &["-n", "--with-filename", "--null"],
+        }
+    }
 }
 
 /// Runs the agent's exact engine + flags for the grouping path, appending only the
@@ -353,6 +363,193 @@ fn has_context_flag(flags: &[String]) -> bool {
         })
 }
 
+/// Tracking-metrics buffer bound: best-effort on unbounded stdin.
+const STREAM_BUFFER_CAP: usize = 65_536;
+
+fn stdin_only_paths(paths: &[String]) -> bool {
+    paths.is_empty() || paths.iter().all(|p| p == "-")
+}
+
+struct StdinStream<'a> {
+    engine: Engine,
+    extra_args: &'a [String],
+    patterns: &'a [String],
+    pattern_display: &'a str,
+    real_cmd: &'a str,
+    rtk_label: &'a str,
+    max_line_len: usize,
+    max_results: usize,
+    context_only: bool,
+}
+
+fn spawn_stdin_engine(s: &StdinStream) -> Result<std::process::Child> {
+    let mut cmd = resolved_command(s.engine.bin());
+    cmd.args(s.engine.stdin_parse_flags());
+    for a in s.extra_args {
+        cmd.arg(a);
+    }
+    for p in s.patterns {
+        cmd.args(["-e", p]);
+    }
+    cmd.arg("--");
+    cmd.stdin(std::process::Stdio::inherit());
+    cmd.stdout(std::process::Stdio::piped());
+    // Inherited stderr stays real-time and avoids a two-pipe read deadlock.
+    cmd.stderr(std::process::Stdio::inherit());
+    cmd.spawn().context("failed to spawn search engine")
+}
+
+fn render_stream_line(
+    line: &str,
+    s: &StdinStream,
+    show_file: bool,
+    show_line: bool,
+    context_re: Option<&Regex>,
+) -> String {
+    match parse_match_line(line) {
+        Some((file, line_num, is_match, content)) => {
+            let cleaned = clean_line(content, s.max_line_len, context_re, s.pattern_display);
+            let sep = if is_match { ':' } else { '-' };
+            let mut r = String::new();
+            if show_file {
+                r.push_str(&compact_path(&file));
+                r.push(sep);
+            }
+            if show_line {
+                r.push_str(&line_num.to_string());
+                r.push(sep);
+            }
+            r.push_str(&cleaned);
+            r
+        }
+        // Unknown shapes pass through verbatim, minus the --null parse aid.
+        None => line.replace('\0', ":"),
+    }
+}
+
+/// Emits each match as it arrives: capture-to-EOF delivered nothing when a
+/// pipeline like `tail -f log | rtk grep ERROR` was killed (#2962). No upfront
+/// header — the total is unknowable mid-stream, which also means the
+/// never-worse output guard cannot apply here.
+fn run_streamed_stdin(timer: &tracking::TimedExecution, s: &StdinStream) -> Result<i32> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut child = spawn_stdin_engine(s)?;
+    let Some(child_out) = child.stdout.take() else {
+        let code = child.wait().map(status_to_exit_code).unwrap_or(1);
+        return Ok(code);
+    };
+
+    let context_re = if s.context_only {
+        Regex::new(&format!(
+            "(?i).{{0,20}}{}.*",
+            regex::escape(s.pattern_display)
+        ))
+        .ok()
+    } else {
+        None
+    };
+
+    let show_file = has_short_flag(s.extra_args, 'H')
+        || has_short_flag(s.extra_args, 'r')
+        || has_short_flag(s.extra_args, 'R')
+        || s.extra_args
+            .iter()
+            .any(|f| f == "--with-filename" || f == "--recursive");
+    let show_line = !has_short_flag(s.extra_args, 'N')
+        && !s.extra_args.iter().any(|f| f == "--no-line-number");
+
+    // stdin is one pseudo-file: apply the same per-file cap as file mode.
+    let cap = s.max_results.min(config::limits().grep_max_per_file);
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut reader = BufReader::new(child_out);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut emitted: usize = 0;
+    let mut total: usize = 0;
+    let mut tee: Option<crate::core::tee::TeeStream> = None;
+    let mut tracked = String::new();
+    let mut output = String::new();
+
+    loop {
+        buf.clear();
+        // Byte-level read + lossy decode, matching the capture path's
+        // from_utf8_lossy: one non-UTF-8 line must not abort the stream.
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buf);
+        // The tee and savings baseline hold what the engine printed
+        // (parse aid normalized), not the compacted render.
+        let raw = line.replace('\0', ":");
+        let rendered = render_stream_line(&line, s, show_file, show_line, context_re.as_ref());
+        total += 1;
+        if tracked.len() < STREAM_BUFFER_CAP {
+            tracked.push_str(&raw);
+            tracked.push('\n');
+        }
+
+        if total <= cap {
+            // Downstream closed early: stop emitting, never fail the command.
+            if writeln!(out, "{}", rendered).is_err() {
+                break;
+            }
+            emitted += 1;
+            if output.len() < STREAM_BUFFER_CAP {
+                output.push_str(&rendered);
+                output.push('\n');
+            }
+            continue;
+        }
+
+        // The hint must go out at cap time — a followed stream never reaches
+        // EOF, and a cap without a live recovery path mutes the monitor.
+        if total == cap + 1 {
+            tee = crate::core::tee::TeeStream::create(&format!("{}_stdin", s.engine.label()));
+            if let Some(ref mut t) = tee {
+                for h in tracked.lines().take(cap) {
+                    t.write_line(h);
+                }
+                let hint = format!("  +more in (standard input) {}", t.tail_hint(emitted + 1));
+                if writeln!(out, "{}", hint).is_err() {
+                    break;
+                }
+                let _ = out.flush();
+                output.push_str(&hint);
+                output.push('\n');
+            }
+        }
+        match tee {
+            Some(ref mut t) => t.write_line(&raw),
+            // No tee means no recovery path, so capping would hide data.
+            None => {
+                if writeln!(out, "{}", rendered).is_err() {
+                    break;
+                }
+                emitted += 1;
+                if output.len() < STREAM_BUFFER_CAP {
+                    output.push_str(&rendered);
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    drop(out);
+
+    let exit_code = child.wait().map(status_to_exit_code).unwrap_or(1);
+
+    timer.track(s.real_cmd, s.rtk_label, &tracked, &output);
+    Ok(exit_code)
+}
+
 pub fn run(
     engine: Engine,
     max_line_len: usize,
@@ -406,6 +603,23 @@ pub fn run(
     // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
     if has_format_flag(&extra_args) {
         return passthrough(&timer, engine, &args, &real_cmd);
+    }
+
+    if stdin_only_paths(&paths) {
+        return run_streamed_stdin(
+            &timer,
+            &StdinStream {
+                engine,
+                extra_args: &extra_args,
+                patterns: &patterns,
+                pattern_display: &pattern_display,
+                real_cmd: &real_cmd,
+                rtk_label: &rtk_label,
+                max_line_len,
+                max_results,
+                context_only,
+            },
+        );
     }
 
     let result = engine_capture(engine, &extra_args, &patterns, &paths)?;
@@ -1427,5 +1641,49 @@ mod tests {
         assert!(f(&["--before-context=2"]));
         assert!(f(&["--context=1"]));
         assert!(!f(&["--color", "auto"]));
+    }
+
+    // --- streamed stdin mode (#2962) ---
+
+    #[test]
+    fn test_stdin_only_paths() {
+        assert!(stdin_only_paths(&[]));
+        assert!(stdin_only_paths(&["-".to_string()]));
+        assert!(!stdin_only_paths(&["file.txt".to_string()]));
+        assert!(!stdin_only_paths(&["-".to_string(), "file.txt".to_string()]));
+    }
+
+    #[test]
+    fn test_render_stream_line() {
+        let s = StdinStream {
+            engine: Engine::Grep,
+            extra_args: &[],
+            patterns: &[],
+            pattern_display: "match",
+            real_cmd: "grep match",
+            rtk_label: "rtk grep",
+            max_line_len: 80,
+            max_results: 200,
+            context_only: false,
+        };
+        assert_eq!(
+            render_stream_line("(standard input)\u{0}7:match here", &s, false, true, None),
+            "7:match here"
+        );
+        assert_eq!(
+            render_stream_line("(standard input)\u{0}8-context here", &s, false, true, None),
+            "8-context here"
+        );
+        assert_eq!(
+            render_stream_line("(standard input)\u{0}7:match here", &s, false, false, None),
+            "match here"
+        );
+        // Unparsed shapes (context separators, engine notices) pass through
+        // verbatim, minus the --null parse aid.
+        assert_eq!(render_stream_line("--", &s, false, true, None), "--");
+        assert_eq!(
+            render_stream_line("odd\u{0}shape", &s, false, true, None),
+            "odd:shape"
+        );
     }
 }

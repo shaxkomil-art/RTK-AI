@@ -188,24 +188,24 @@ pub fn tee_and_hint(raw: &str, command_slug: &str, exit_code: i32) -> Option<Str
     Some(format_hint(&path))
 }
 
-fn force_tee_path(content: &str, command_slug: &str) -> Option<PathBuf> {
+fn enabled_tee_dir() -> Option<(Config, PathBuf)> {
     if std::env::var("RTK_TEE").ok().as_deref() == Some("0") {
         return None;
     }
-
-    if content.is_empty() {
-        return None;
-    }
-
     let config = Config::load().ok()?;
-
     if !config.tee.enabled {
         return None;
     }
-
     let tee_dir = get_tee_dir(&config)?;
-    let tee_dir = std::fs::create_dir_all(&tee_dir).ok().and(Some(tee_dir))?;
+    std::fs::create_dir_all(&tee_dir).ok()?;
+    Some((config, tee_dir))
+}
 
+fn force_tee_path(content: &str, command_slug: &str) -> Option<PathBuf> {
+    if content.is_empty() {
+        return None;
+    }
+    let (config, tee_dir) = enabled_tee_dir()?;
     write_tee_file(
         content,
         command_slug,
@@ -233,6 +233,66 @@ pub fn force_tee_tail_hint(
         line_offset,
         display_path(&path)
     ))
+}
+
+/// Write-through tee: each line is flushed on arrival so the recovery file
+/// survives a killed pipeline (#2962).
+pub struct TeeStream {
+    file: std::fs::File,
+    path: PathBuf,
+    written: usize,
+    max_bytes: usize,
+    capped: bool,
+}
+
+impl TeeStream {
+    pub fn create(command_slug: &str) -> Option<TeeStream> {
+        let (config, tee_dir) = enabled_tee_dir()?;
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let path = tee_dir.join(format!("{}_{}.log", epoch, sanitize_slug(command_slug)));
+        let stream = TeeStream::new_at(path, config.tee.max_file_size)?;
+        cleanup_old_files(&tee_dir, config.tee.max_files);
+        Some(stream)
+    }
+
+    fn new_at(path: PathBuf, max_bytes: usize) -> Option<TeeStream> {
+        let file = std::fs::File::create(&path).ok()?;
+        Some(TeeStream {
+            file,
+            path,
+            written: 0,
+            max_bytes,
+            capped: false,
+        })
+    }
+
+    pub fn write_line(&mut self, line: &str) {
+        use std::io::Write;
+        if self.capped {
+            return;
+        }
+        if self.written + line.len() + 1 > self.max_bytes {
+            self.capped = true;
+            let _ = writeln!(self.file, "\n--- truncated at {} bytes ---", self.written);
+            let _ = self.file.flush();
+            return;
+        }
+        if writeln!(self.file, "{}", line).is_ok() {
+            self.written += line.len() + 1;
+            let _ = self.file.flush();
+        }
+    }
+
+    pub fn tail_hint(&self, line_offset: usize) -> String {
+        format!(
+            "[see remaining: tail -n +{} {}]",
+            line_offset,
+            display_path(&self.path)
+        )
+    }
 }
 
 /// TeeMode controls when tee writes files.
@@ -523,5 +583,38 @@ directory = "/tmp/rtk-tee"
         assert!(hint.starts_with("[see remaining: tail -n +22 "));
         assert!(hint.ends_with(']'));
         assert!(hint.contains("123_docker_images.log"));
+    }
+
+    // --- TeeStream (write-through streaming tee, #2962) ---
+
+    #[test]
+    fn test_tee_stream_writes_lines_and_hint() {
+        let path = std::env::temp_dir().join(format!("rtk_tee_stream_{}.log", std::process::id()));
+        let mut t = TeeStream::new_at(path.clone(), 1024).expect("create stream");
+        t.write_line("one");
+        t.write_line("two");
+        let content = std::fs::read_to_string(&path).expect("read tee file");
+        assert_eq!(content, "one\ntwo\n");
+        let hint = t.tail_hint(2);
+        assert!(hint.starts_with("[see remaining: tail -n +2 "));
+        assert!(hint.ends_with(']'));
+        // nosemgrep: filesystem-deletion
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_tee_stream_caps_at_max_bytes_with_marker() {
+        let path = std::env::temp_dir().join(format!("rtk_tee_cap_{}.log", std::process::id()));
+        let mut t = TeeStream::new_at(path.clone(), 10).expect("create stream");
+        t.write_line("12345678");
+        t.write_line("overflow line");
+        t.write_line("ignored after cap");
+        let content = std::fs::read_to_string(&path).expect("read tee file");
+        assert!(content.starts_with("12345678\n"));
+        assert!(content.contains("truncated at 9 bytes"));
+        assert!(!content.contains("overflow line"));
+        assert!(!content.contains("ignored after cap"));
+        // nosemgrep: filesystem-deletion
+        let _ = std::fs::remove_file(&path);
     }
 }
