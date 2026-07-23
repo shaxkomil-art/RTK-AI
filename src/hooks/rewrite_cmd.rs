@@ -127,18 +127,26 @@ mod tests {
 
         #[test]
         fn test_fd_dup_redirect_still_rewrites() {
-            assert!(matches!(
-                evaluate("git status 2>&1", &[], &[]),
-                RewriteOutcome::Ask(_)
-            ));
+            // Accept both Ask and Allow: the exact verdict depends on local
+            // permission settings (Allow when `Bash(git *)` is configured).
+            let result = evaluate("git status 2>&1", &[], &[]);
+            assert!(
+                matches!(result, RewriteOutcome::Ask(_) | RewriteOutcome::Allow(_)),
+                "fd-dup redirect should still be rewritten, got {:?}",
+                result
+            );
         }
 
         #[test]
         fn test_plain_command_still_rewrites() {
-            assert!(matches!(
-                evaluate("git status", &[], &[]),
-                RewriteOutcome::Ask(_)
-            ));
+            // Accept both Ask and Allow: the exact verdict depends on local
+            // permission settings (Allow when `Bash(git *)` is configured).
+            let result = evaluate("git status", &[], &[]);
+            assert!(
+                matches!(result, RewriteOutcome::Ask(_) | RewriteOutcome::Allow(_)),
+                "plain command should still be rewritten, got {:?}",
+                result
+            );
         }
     }
 
