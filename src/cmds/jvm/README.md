@@ -31,6 +31,15 @@ Key behaviours:
 - **Reactor Summary preservation** — for multi-module builds, the trailing `Reactor Summary for <root>` block with per-module SUCCESS/FAILURE rows is kept (toggled by a `[INFO] Reactor Summary for ` header and cleared on `BUILD SUCCESS` / `BUILD FAILURE`).
 - **Failure cap** — both the count of emitted failing test classes and the size of the `[ERROR] Failures:` summary block are bounded by `MAX_MVN_FAILING_CLASSES = CAP_WARNINGS` (the shared test-failure cap class from `src/core/truncate.rs`, same binding as pytest/rspec/rake/runner). Excess emissions are replaced by a single `… +N more failing test classes` / `… +N more failures` tail (canonical `join_with_overflow` shape) to keep large failure sets compact; the raw output stays recoverable via the tee `[full output: …]` hint. Per the core cap policy, a cap of `0` means summary-only: no blocks emitted, the tail still counts every dropped class.
 
+
+### Surefire XML recovery (`surefire_recovery.rs`)
+
+Maven's stdout is not always a complete record of what failed: a forked-VM crash, parallel forks interleaving output, `-q`, `<redirectTestOutputToFile>`, `-Dmaven.test.failure.ignore=true`, or a truncated log can all hide per-test detail that `target/surefire-reports/TEST-*.xml` still carries authoritatively.
+
+After the stdout filter runs (Test / Package / quiet routes), `surefire_recovery::recover_missing_failures` parses fresh `target/surefire-reports/` and `target/failsafe-reports/` XML (root + depth-1 reactor modules, mtime-gated to the run's start so stale reports never leak) and compares the XML-reported failures against the filtered text. Failures already visible in the text are left alone; only the ones stdout missed are appended in `[ERROR]`-prefixed native style — assertion message, framework-collapsed stack trace, and captured `system-out`/`system-err` (per-test and total caps). When stdout had no `Tests run:` aggregate at all (blind-stdout case), the aggregate line is restored from the XML. When stdout already tells the whole story — the overwhelmingly common case — the output is unchanged byte for byte.
+
+Supporting modules: `surefire_reports.rs` (quick-xml streaming parser for `TEST-*.xml`), `stack_trace.rs` (segment-aware Java stack-trace collapsing: application frames kept, framework runs collapsed, Caused-by chains preserved), `pom_groupid.rs` (application-package autodetection from `pom.xml` groupId + `src/main/java` walk; empty detection keeps all frames rather than risking signal loss).
+
 Token-savings tests run inline as part of `cargo test --all` and verify ≥90% savings for `mvn test` and ≥85% for `mvn install` on full synthetic fixtures (gzipped, ~1100 lines each). The `flate2` dependency (already in `Cargo.toml`) decompresses the ~3 KB gzipped fixtures in milliseconds.
 
 ### Integrity-check whitelist

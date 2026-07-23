@@ -903,6 +903,34 @@ fn new_mvn_command(args: &[String]) -> Command {
 
 // ── Entry point ─────────────────────────────────────────────────────────────
 
+/// Run a test-producing route with the XML recovery pass appended after the
+/// stdout filter: failures present in fresh `target/surefire-reports/` /
+/// `target/failsafe-reports/` XML but missing from the filtered stdout are
+/// appended (see `surefire_recovery`). When stdout already covers every
+/// XML-reported failure — the common case — output is unchanged.
+fn run_test_producing(
+    args: &[String],
+    tool: &str,
+    base: fn(&str) -> String,
+    tee_slug: &str,
+) -> Result<i32> {
+    let started_at = std::time::SystemTime::now();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let app_pkgs = crate::cmds::jvm::pom_groupid::detect(&cwd);
+    runner::run_filtered(
+        new_mvn_command(args),
+        tool,
+        &args.join(" "),
+        move |raw: &str| {
+            let filtered = base(raw);
+            crate::cmds::jvm::surefire_recovery::recover_missing_failures(
+                &filtered, &cwd, started_at, &app_pkgs,
+            )
+        },
+        RunOptions::with_tee(tee_slug),
+    )
+}
+
 pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     // Verbose flags bypass filtering — user wants full output.
     if args
@@ -925,25 +953,13 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             let osargs: Vec<OsString> = args.iter().map(OsString::from).collect();
             return runner::run_passthrough(tool, &osargs, verbose);
         }
-        return runner::run_filtered(
-            new_mvn_command(args),
-            tool,
-            &args_display,
-            filter_quiet,
-            RunOptions::with_tee("mvn_quiet"),
-        );
+        return run_test_producing(args, tool, filter_quiet, "mvn_quiet");
     }
 
     let phase = detect_phase(args);
 
     match phase {
-        MvnPhase::Test => runner::run_filtered(
-            new_mvn_command(args),
-            tool,
-            &args_display,
-            filter_surefire,
-            RunOptions::with_tee("mvn_test"),
-        ),
+        MvnPhase::Test => run_test_producing(args, tool, filter_surefire, "mvn_test"),
         MvnPhase::Compile => runner::run_filtered(
             new_mvn_command(args),
             tool,
@@ -951,13 +967,7 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
             filter_compile,
             RunOptions::with_tee("mvn_compile"),
         ),
-        MvnPhase::Package => runner::run_filtered(
-            new_mvn_command(args),
-            tool,
-            &args_display,
-            filter_package,
-            RunOptions::with_tee("mvn_package"),
-        ),
+        MvnPhase::Package => run_test_producing(args, tool, filter_package, "mvn_package"),
         MvnPhase::Passthrough => {
             let osargs: Vec<OsString> = args.iter().map(OsString::from).collect();
             runner::run_passthrough(tool, &osargs, verbose)
